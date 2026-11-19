@@ -24,6 +24,7 @@ async function fixture(t: TestContext) {
   const controller = new AbortController()
   const lifetime = new AbortController()
   const ctx: ImageContext = {
+    location: { directory, project: { id: "project_test", directory } },
     session: { async context() { return [] }, async get() { return {
       id: "ses_test", projectID: "project_test", location: { directory: location },
       cost: 0, tokens: { input: 0, output: 0, reasoning: 0, cache: { read: 0, write: 0 } },
@@ -122,9 +123,22 @@ test("subscription external references default to enabled with separate generati
   await f.run(input)
   assert.deepEqual(permissions.map(request => request.action), ["chatgpt_image", "edit", "external_directory", "read"])
   assert.deepEqual(permissions[0]?.resources, ["gpt-image-2"])
-  assert.deepEqual(permissions[1]?.resources, [join(f.directory, "new.png")])
+  const absolute = join(f.directory, "new.png").replaceAll("\\", "/")
+  assert.deepEqual(permissions[1]?.resources, ["new.png", absolute])
+  assert.deepEqual(permissions[1]?.save, [absolute])
   assert.equal(f.requests, 1)
 })
+
+for (const spelling of ["relative", "absolute"]) {
+  test(`subscription checks ${spelling} output rules before credentials or dispatch`, async t => {
+    const f = await fixture(t)
+    const path = spelling === "relative" ? "output/new.png" : join(f.directory, "output/new.png").replaceAll("\\", "/")
+    f.permission(async input => { if (input.action === "edit" && input.resources.includes(path)) throw new Error("output denied") })
+    await assert.rejects(f.run(), /output denied/)
+    assert.equal(f.requests, 0)
+    assert.equal(f.credentialReads, 0)
+  })
+}
 
 for (const action of ["chatgpt_image", "edit", "read"]) {
   test(`denied ${action} permission stops credential resolution, network and output`, async t => {
@@ -168,6 +182,15 @@ test("session movement after generation prevents output at the stale location", 
   f.fetch(async () => { f.move(join(f.directory, "moved")); return Response.json({ data: [{ b64_json: png.toString("base64") }] }) })
   await assert.rejects(f.run(), /session moved/)
   await assert.rejects(readFile(join(f.directory, "output/new.png")), { code: "ENOENT" })
+})
+
+test("does not borrow the plugin instance's worktree for another session location", async t => {
+  const f = await fixture(t)
+  f.move(join(f.directory, "different"))
+  await assert.rejects(f.run(), /does not match the session/)
+  assert.deepEqual(f.permissions, [])
+  assert.equal(f.credentialReads, 0)
+  assert.equal(f.requests, 0)
 })
 
 for (const kind of ["session", "unload", "timeout"] as const) {

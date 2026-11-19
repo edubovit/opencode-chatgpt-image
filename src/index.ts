@@ -19,7 +19,7 @@ export default Plugin.define({
     const lifetime = new AbortController()
     const imageTool = config.mode === "api" ? createApiImageTool(ctx, lifetime.signal, config) : createImageTool(ctx, lifetime.signal, undefined, undefined, config.allowExternalReferences)
     const tool = await withSessionToggle(ctx, imageTool, lifetime.signal, config.enabledByDefault)
-    for (const hook of ["context", "compaction", "generate"] as const) {
+    for (const hook of ["context", "generate"] as const) {
       await ctx.session.hook(hook, async event => {
         const definition = event.tools[tool.name]
         if (!definition || lifetime.signal.aborted) return

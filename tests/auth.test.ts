@@ -22,13 +22,27 @@ for (const method of ["chatgpt-browser", "chatgpt-headless"]) {
   })
 }
 
-test("coalesces concurrent credential refreshes without caching the result", async () => {
-  let calls = 0
-  const resolve = createAuthResolver({ async active() { return connection }, async resolve() { calls++; return credential() } })
-  await Promise.all([resolve(), resolve(), resolve()])
-  assert.equal(calls, 1)
-  await resolve()
-  assert.equal(calls, 2)
+test("concurrent invocations follow their own active-account checks", async () => {
+  const second = Connection.CredentialInfo.make({ ...connection, id: Credential.ID.make("cred_second") })
+  let active = connection
+  const started = Promise.withResolvers<void>()
+  const release = Promise.withResolvers<void>()
+  const resolve = createAuthResolver({ async active() { return active }, async resolve(value) {
+    if (value === connection) { started.resolve(); await release.promise }
+    return { ...credential(), access: value === second ? "second-token" : "first-token" }
+  } })
+  const firstResult = resolve()
+  await started.promise
+  active = second
+  const secondResult = resolve()
+  release.resolve()
+  await assert.rejects(firstResult, /account changed/)
+  assert.equal((await secondResult).accessToken, "second-token")
+})
+
+test("zero expiry means no lifetime supplied by the issuer", async () => {
+  const resolve = createAuthResolver({ async active() { return connection }, async resolve() { return { ...credential(), expires: 0 } } })
+  assert.equal((await resolve()).accessToken, "test-access")
 })
 
 for (const active of [undefined, { type: "env", name: "OPENAI_API_KEY" }, { ...connection, method: "key" }, { ...connection, method: "external" }] as const) {
@@ -42,12 +56,14 @@ for (const value of [
   undefined,
   Credential.Key.make({ type: "key", key: "test-api-key" }),
   credential("chatgpt-token-sharing"),
+  { ...credential("chatgpt-token-sharing"), expires: 0 },
   credential("oauth"),
   credential("chatgpt-browser", { clientID: "client" }),
   credential("chatgpt-headless", { scopes: [] }),
   { ...credential(), access: "" },
   { ...credential(), access: "token\r\nunsafe" },
   { ...credential(), expires: Date.now() - 100 },
+  { ...credential(), expires: -1 },
   { ...credential(), expires: Infinity },
   credential("chatgpt-browser", { accountID: 123 }),
   credential("chatgpt-browser", { accountID: "bad\nheader" }),

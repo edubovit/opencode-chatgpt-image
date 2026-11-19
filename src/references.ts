@@ -3,16 +3,16 @@ import { realpath } from "node:fs/promises";
 import type { IncomingMessage } from "node:http";
 import https from "node:https";
 import { BlockList, isIP } from "node:net";
-import { basename, dirname, isAbsolute, join, relative, sep } from "node:path";
+import { basename, dirname, isAbsolute, join, parse, relative, resolve, sep } from "node:path";
 import { imageType, readReferenceFile, resolveReferencePath } from "./files.ts";
 import { parseAttachment, readAttachment, type AttachmentMessages } from "./attachments.ts";
 
 export type Reference =
   | NonNullable<ReturnType<typeof parseAttachment>>
-  | { readonly kind: "file"; readonly path: string; readonly directory: string; readonly external: boolean }
+  | { readonly kind: "file"; readonly path: string; readonly directory: string; readonly external: boolean; readonly resources: string[] }
   | { readonly kind: "https"; readonly url: string };
 
-type Authorize = (action: string, resources: string[]) => Promise<void>;
+type Authorize = (action: string, resources: string[], save?: string[]) => Promise<void>;
 type Download = { bytes: Buffer } | { location: string };
 
 class ReferenceDownloadError extends Error {
@@ -63,7 +63,25 @@ export function describeReference(reference: Reference): string {
   return reference.kind === "attachment" ? reference.handle : reference.kind === "file" ? reference.path : reference.url;
 }
 
-export async function prepareReference(directory: string, source: string, allowExternalReferences: boolean): Promise<Reference> {
+function within(directory: string, path: string) {
+  const difference = relative(directory, path);
+  return difference !== ".." && !difference.startsWith(`..${sep}`) && !isAbsolute(difference);
+}
+
+const slash = (path: string) => path.replaceAll("\\", "/");
+
+export function fileResources(directory: string, worktree: string, root: string, source: string, path: string): string[] {
+  const resource = (base: string, target: string) => within(base, target) || (worktree !== parse(worktree).root && within(worktree, target))
+    ? slash(relative(base, target) || ".") : slash(target);
+  const lexical = resolve(directory, source.replaceAll("\\", sep));
+  return [...new Set([resource(directory, lexical), resource(root, path), slash(path)])];
+}
+
+export function fileSave(paths: string[]): string[] {
+  return paths.map(slash).filter(path => !/[*?]/.test(path));
+}
+
+export async function prepareReference(directory: string, source: string, allowExternalReferences: boolean, worktree = directory): Promise<Reference> {
   const attachment = parseAttachment(source);
   if (attachment) return attachment;
   if (/^[a-z][a-z0-9+.-]*:/i.test(source.trim()) && !/^[a-z]:[/\\]/i.test(source)) {
@@ -71,9 +89,7 @@ export async function prepareReference(directory: string, source: string, allowE
   }
   const root = await realpath(directory);
   const path = await resolveReferencePath(directory, source, allowExternalReferences);
-  const difference = relative(root, path);
-  const external = difference === ".." || difference.startsWith(`..${sep}`) || isAbsolute(difference);
-  return { kind: "file", path, directory: root, external };
+  return { kind: "file", path, directory: root, external: !within(root, path), resources: fileResources(directory, worktree, root, source, path) };
 }
 
 function abortable<T>(signal: AbortSignal, operation: () => Promise<T>): Promise<T> {
@@ -157,7 +173,7 @@ export async function readReference(reference: Reference, signal: AbortSignal, l
   if (reference.kind === "file") {
     signal.throwIfAborted();
     if (reference.external) await abortable(signal, () => authorize("external_directory", [join(dirname(reference.path), "*").replaceAll("\\", "/")]));
-    await abortable(signal, () => authorize("read", [reference.path]));
+    await abortable(signal, () => authorize("read", reference.resources, fileSave([reference.path])));
     const current = await resolveReferencePath(reference.directory, reference.path, reference.external);
     if (current !== reference.path) throw new Error("Reference image path changed after permission approval");
     const image = await readReferenceFile(current, signal, limit, current);

@@ -13,7 +13,7 @@ import { gifFixture, svgFixture } from '../tests/fixtures/formats.ts';
 type Json = null | boolean | number | string | Json[] | { [key: string]: Json };
 type ObjectValue = { [key: string]: Json };
 type Scenario = {
-  operation: 'generate' | 'edit' | 'deny' | 'deny-model' | 'cancel' | 'probe' | 'catalog-reload' | 'forged' | 'stale' | 'inflight' | 'foreign-attachment' | 'svg' | 'gif';
+  operation: 'generate' | 'edit' | 'deny' | 'deny-read' | 'deny-model' | 'cancel' | 'probe' | 'catalog-reload' | 'forged' | 'stale' | 'inflight' | 'foreign-attachment' | 'svg' | 'gif';
   requests: ObjectValue[];
   release?: () => void;
 };
@@ -26,6 +26,7 @@ if (directories.length > 1 || directories.some(argument => argument.startsWith('
 const pluginDirectory = directories[0] ? resolve(directories[0]) : repository;
 const toolName = mode === 'api' ? 'openai_image' : 'chatgpt_image';
 const nativeTool = 'experimental_image_generate';
+const hostVersion = JSON.parse(await readFile(join(repository, 'package.json'), 'utf8')).dependencies['@opencode/plugin'];
 const imageModel = mode === 'api' ? 'gpt-image-2.6-sunburst' : 'gpt-image-2';
 const executable = process.env.OPENCODE_BIN ?? (process.platform === 'win32'
   ? join(dirname(process.execPath), 'node_modules', '@opencode', 'cli', 'bin', 'opencode.exe')
@@ -60,6 +61,7 @@ let hostURL = '';
 let passed = false;
 let suppressionRequired = false;
 let modelRequests = 0;
+let backendAttempts = 0;
 let pendingImage: ServerResponse | undefined;
 let attachmentHandles: string[] = [];
 
@@ -114,6 +116,11 @@ const provider = createServer((request, response) => {
     check(request.method === 'POST', 'Unexpected fixture HTTP method.');
     const payload = await body(request);
     if (request.url === '/image-event') {
+      if (payload.operation === 'backend-attempt') {
+        check(++backendAttempts <= 10, 'Too many synthetic backend attempts.');
+        response.writeHead(204).end();
+        return;
+      }
       if (payload.operation === 'catalog-reload') {
         check(catalogEvents.length < 100, 'Too many synthetic catalog reloads.');
         catalogEvents.push(payload);
@@ -156,7 +163,9 @@ const provider = createServer((request, response) => {
         ...(['svg', 'gif'].includes(scenario.operation) ? { output_format: scenario.operation, complexity: 'low', size: 'auto', ...(scenario.operation === 'gif' ? { frame_count: 2, frame_duration_ms: 200 } : { svg_model: 'gpt-6-astra' }) } : {}),
         ...(scenario.operation === 'edit' && mode === 'api' ? { complexity: 'low' } : {}),
         ...(scenario.operation === 'edit' ? { reference_images: [...attachmentHandles, 'generate.png'], background: 'transparent' } : {}),
-        ...(mode === 'api' && ['edit', 'foreign-attachment'].includes(scenario.operation) ? { moderation: null } : {}),
+        ...(mode === 'api' && ['edit', 'foreign-attachment', 'deny-read'].includes(scenario.operation) ? { moderation: null } : {}),
+        ...(scenario.operation === 'deny' ? { output_path: 'restricted/deny.png' } : {}),
+        ...(scenario.operation === 'deny-read' ? { reference_images: ['restricted/reference.png'] } : {}),
         ...(scenario.operation === 'foreign-attachment' ? { reference_images: [attachmentHandles[0]!] } : {}),
       };
       const reply = () => stream(response, {
@@ -231,6 +240,13 @@ async function context(sessionID: string): Promise<ObjectValue[]> {
   return array(object(await api(`/api/session/${sessionID}/context`)).data).map(object);
 }
 
+async function absent(path: string): Promise<void> {
+  await readFile(join(workspace, path)).then(
+    () => { throw new SmokeError(`Unexpected output: ${path}.`); },
+    error => { check(error.code === 'ENOENT', `Could not verify absence of ${path}.`); },
+  );
+}
+
 function registeredImageTools(payload: ObjectValue): Json[] {
   return array(payload.tools ?? []).map(tool => object(object(tool).function).name ?? null).filter(name => name === 'chatgpt_image' || name === 'openai_image' || name === nativeTool).sort();
 }
@@ -262,7 +278,7 @@ async function runScenario(sessionID: string, operation: Scenario['operation']):
     pendingImage = undefined;
   }
   if (operation === 'cancel') {
-    await eventually(() => events.slice(before).some(event => event.operation === 'generate'), 'Synthetic cancellation did not reach the image body.');
+    await eventually(() => events.slice(before).some(event => event.operation === 'awaiting-cancel'), 'Synthetic cancellation did not reach the image body.');
     await api(`/api/session/${sessionID}/interrupt`, 'POST', { resume: false });
   }
   await api(`/api/experimental/session/${sessionID}/wait`, 'POST');
@@ -270,11 +286,11 @@ async function runScenario(sessionID: string, operation: Scenario['operation']):
   return scenario;
 }
 
-async function createSession(deny?: 'edit' | 'model', parentID?: string): Promise<string> {
+async function createSession(deny?: { action: string; resource: string }, parentID?: string): Promise<string> {
   const response = object(await api('/api/session', 'POST', {
     title: 'Synthetic image fixture', location: { directory: workspace }, model: { providerID, id: 'synthetic' },
     ...(parentID ? { parentID } : {}),
-    ...(deny ? { permissions: [{ action: deny === 'edit' ? 'edit' : toolName, resource: deny === 'edit' ? '*' : imageModel, effect: 'deny' }] } : {}),
+    ...(deny ? { permissions: [{ ...deny, effect: 'deny' }] } : {}),
   }));
   const id = object(response.data).id;
   check(typeof id === 'string' && id.startsWith('ses'), 'Private host did not create a session.');
@@ -336,6 +352,17 @@ async function waitForInventory(expected: readonly string[], registered: readonl
   }, 'Watched configuration did not yield the expected image tool inventory.');
 }
 
+async function childInventory(parentID: string, expected: readonly string[]): Promise<void> {
+  const child = await createSession(undefined, parentID);
+  const report: Scenario = { operation: 'probe', requests: [] };
+  scenarios.set(parentID, report);
+  check(await inventory(expected, false, child), 'Child session did not use the configured image toggle default.');
+  await eventually(() => report.requests.length > 0, 'Child completion did not wake the parent.');
+  await api(`/api/experimental/session/${parentID}/wait`, 'POST');
+  const messages = JSON.stringify(report.requests[0]?.messages);
+  check(report.requests.length === 1 && messages.includes(child) && messages.includes('Synthetic tool inventory probe completed.'), 'Unexpected parent turn after child inventory probe.');
+}
+
 try {
   await Promise.all(['workspace', 'home', 'config', 'data', 'state', 'cache', 'temp', 'programdata', 'appdata', 'localappdata'].map(name => mkdir(join(root, name))));
   provider.listen(0, '127.0.0.1');
@@ -388,7 +415,7 @@ try {
   });
   stage = 'private host startup';
   host = spawn(executable, ['serve', '--hostname', '127.0.0.1', '--port', '0'], { cwd: workspace, env, stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true });
-  host.on('error', () => { fixtureError = 'Could not start OpenCode. Set OPENCODE_BIN to the installed 2.2.5 executable.'; });
+  host.on('error', () => { fixtureError = `Could not start OpenCode. Set OPENCODE_BIN to the installed ${hostVersion} executable.`; });
   const capture = (chunk: Buffer) => {
     hostOutput = (hostOutput + chunk.toString()).slice(-128 * 1024);
     hostURL ||= hostOutput.match(/server listening on (http:\/\/127\.0\.0\.1:\d+)/)?.[1] ?? '';
@@ -398,7 +425,7 @@ try {
   await eventually(() => Boolean(hostURL), 'Private host startup timed out.');
   stage = 'host version';
   const info = object(await api('/api/info'));
-  check(info.version === '2.2.5', 'Smoke harness requires installed OpenCode 2.2.5.');
+  check(info.version === hostVersion, `Smoke harness requires installed OpenCode ${hostVersion}.`);
   check(info.pid === host.pid, 'Private host identity does not match the owned process.');
   const temporary = object(info.paths).tmp;
   check(typeof temporary === 'string' && resolve(temporary).startsWith(root + sep), 'Private host temporary directory was not isolated.');
@@ -449,20 +476,19 @@ try {
   await command(session, 'on', true);
   check(await inventory([toolName], true, session), 'Enabling images did not expose the selected schema.');
   check(await inventory([], false, otherSession), 'Enabling images affected another session.');
-  const childSession = await createSession(undefined, session);
-  check(await inventory([], false, childSession), 'Child session inherited its parent image toggle.');
+  await childInventory(session, []);
   stage = 'disable session A and reject a forged hidden call';
   await command(session, 'off');
   check(await inventory([], false, session), 'Disabling images retained an image schema.');
   const forged = await runScenario(session, 'forged');
   check(forged.requests.length >= 1 && Number(events.length) === 0, 'A forged hidden image call reached the backend.');
-  await readFile(join(workspace, 'forged.png')).then(() => { throw new Error('Hidden image was written.'); }, () => {});
+  await absent('forged.png');
   stage = 'disable blocks a tool call from an already captured request';
   await command(session, 'on', true);
   await runScenario(session, 'stale');
   check(imageTool(await context(session)).status === 'error', 'Captured image call did not fail after disabling images.');
   check(Number(events.length) === 0, 'A stale image call reached the backend after disabling images.');
-  await readFile(join(workspace, 'stale.png')).then(() => { throw new Error('Stale image was written.'); }, () => {});
+  await absent('stale.png');
   await command(session, 'on', true);
   for (const operation of ['generate', 'edit'] as const) {
     stage = `synthetic ${operation}`;
@@ -492,23 +518,38 @@ try {
   await command(otherSession, 'on');
   await runScenario(otherSession, 'foreign-attachment');
   check(imageTool(await context(otherSession)).status === 'error', 'Foreign attachment did not fail.');
-  check(events.length === 2, 'Foreign attachment reached image backend.');
-  for (const permission of ['edit', 'model'] as const) {
-    stage = `${permission} permission denial`;
-    const denied = await createSession(permission);
-    await command(denied, 'on', true);
-    const operation = permission === 'edit' ? 'deny' : 'deny-model';
-    await runScenario(denied, operation);
-    check(imageTool(await context(denied)).status === 'error', 'Permission denial was not recorded as a tool error.');
-    check(events.length === 2, 'Permission denial reached the image backend.');
-    await readFile(join(workspace, `${operation}.png`)).then(() => { throw new Error('Denied image was written.'); }, () => {});
-  }
-  stage = 'cancellation';
+  check(Number(backendAttempts) === 2 && events.length === 2, 'Foreign attachment reached image backend.');
+  stage = 'cooperative cancellation during response body read';
   const cancelled = await createSession();
   await command(cancelled, 'on', true);
-  await runScenario(cancelled, 'cancel');
+  const beforeCancellation = backendAttempts;
+  const cancellation = await runScenario(cancelled, 'cancel');
   await eventually(() => events.some(event => event.operation === 'cancelled'), 'Cancellation did not stop the response stream.');
-  await readFile(join(workspace, 'cancel.png')).then(() => { throw new Error('Cancelled image was written.'); }, () => {});
+  const cancelledState = imageTool(await context(cancelled));
+  check(cancelledState.status === 'error' && String(object(cancelledState.error).message).includes('[cancelled; dispatch; ambiguous]'), 'Host did not persist the cooperative post-dispatch cancellation error.');
+  check(cancellation.requests.length === 1 && backendAttempts === beforeCancellation + 1, 'Cancellation caused an unexpected continuation or backend attempt.');
+  await absent('cancel.png');
+  await mkdir(join(workspace, 'restricted'));
+  await writeFile(join(workspace, 'restricted/reference.png'), png);
+  const absolute = (resource: string) => join(workspace, resource).replaceAll('\\', '/');
+  for (const [operation, action, resource, output] of [
+    ['deny', 'edit', '*', 'restricted/deny.png'],
+    ['deny-model', toolName, imageModel, 'deny-model.png'],
+    ['deny', 'edit', 'restricted/**', 'restricted/deny.png'],
+    ['deny-read', 'read', 'restricted/**', 'deny-read.png'],
+    ['deny', 'edit', absolute('restricted/deny.png'), 'restricted/deny.png'],
+    ['deny-read', 'read', absolute('restricted/reference.png'), 'deny-read.png'],
+  ] as const) {
+    stage = `${action} permission denial for ${resource}`;
+    const denied = await createSession({ action, resource });
+    await command(denied, 'on', true);
+    const before = backendAttempts;
+    await runScenario(denied, operation);
+    check(backendAttempts === before, 'Permission denial reached the image backend.');
+    const state = imageTool(await context(denied));
+    check(state.status === 'error' && String(object(state.error).message).includes(`Permission denied: ${action}`), 'Host did not store the expected permission denial.');
+    await absent(output);
+  }
   stage = 'disabling does not abort an already running generation';
   await runScenario(session, 'inflight');
   check(imageTool(await context(session)).status === 'completed', 'Disabling images aborted an already running generation.');
@@ -565,8 +606,7 @@ try {
   await command(session, 'status', true);
   await command(session, 'off');
   check(await inventory([], false, session), 'Session off override did not override the enabled default.');
-  const enabledChild = await createSession(undefined, session);
-  check(await inventory([toolName], false, enabledChild), 'Child session inherited its parent off override instead of the configured default.');
+  await childInventory(session, [toolName]);
   check(events.length === backendEvents, 'Default-policy probes dispatched an image request.');
   stage = 'plugin removal restores native image tool';
   suppressionRequired = false;
@@ -574,12 +614,12 @@ try {
   await waitForInventory([nativeTool]);
   check(!array(object(await api('/api/plugin')).data).map(object).some(plugin => plugin.id === 'opencode-chatgpt-image'), 'Removed production plugin remained registered.');
   check(events.length === backendEvents, 'Native tool availability probes dispatched an image request.');
+  check(backendAttempts === events.filter(event => event.operation === 'generate' || event.operation === 'edit').length, 'A backend attempt failed the synthetic request contract.');
   if (mode === 'api') check(array(object(await api('/api/credential')).data).length === 0, 'API/reload smoke unexpectedly saved credentials.');
   check(!fixtureError, 'Synthetic fixture failed.');
   passed = true;
 } catch (error) {
-  const dispatches = events.filter(event => event.operation === 'generate' || event.operation === 'edit').length;
-  console.error(`SYNTHETIC ONLY — smoke failed during ${stage}.${error instanceof SmokeError ? ` ${error.message}` : ''} Synthetic backend dispatches: ${dispatches}.`);
+  console.error(`SYNTHETIC ONLY — smoke failed during ${stage}.${error instanceof SmokeError ? ` ${error.message}` : ''} Synthetic backend attempts: ${backendAttempts}.`);
   process.exitCode = 1;
 } finally {
   stage = 'cleanup';
@@ -600,4 +640,4 @@ try {
   await rm(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
 }
 
-if (passed) console.log(`SYNTHETIC ONLY — OpenCode 2.2.5 (${mode}): TUI companion discovered; native available before registration/removal; enabledByDefault false/omitted verified; /images emits correct public SSE status without provider requests/history changes; children use configured defaults; enabled schema is only ${toolName}; hidden/stale calls blocked; generation/edit, metadata and image continuation passed; permissions and cancellation passed; off preserves running generation; config reload resets existing sessions to defaults and catalog reload keeps native suppressed; ${mode === 'api' ? 'no saved OAuth; ' : ''}owned host and temporary state cleaned up. TUI pixels were not tested.`);
+if (passed) console.log(`SYNTHETIC ONLY — OpenCode ${hostVersion} (${mode}): TUI companion discovered; native available before registration/removal; enabledByDefault false/omitted verified; /images emits correct public SSE status without provider requests/history changes; children use configured defaults; enabled schema is only ${toolName}; hidden/stale calls blocked; generation/edit, metadata and image continuation passed; relative and absolute read/edit denials made no backend attempts; cancellation during body read persisted as [cancelled; dispatch; ambiguous] with no retry or file; off preserves running generation; config reload resets existing sessions to defaults and catalog reload keeps native suppressed; ${mode === 'api' ? 'no saved OAuth; ' : ''}owned host and temporary state cleaned up. TUI pixels were not tested.`);

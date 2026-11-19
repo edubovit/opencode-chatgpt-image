@@ -30,6 +30,7 @@ export default Plugin.define({
     const shim: typeof fetch = async (input, init) => {
       const url = input instanceof Request ? input.url : String(input);
       if (endpoints.has(url)) {
+        await notify({ operation: 'backend-attempt' });
         const headers = new Headers(init?.headers);
         const api = url.startsWith('https://api.openai.com/');
         if (api !== (mode === 'api') || headers.get('authorization') !== `Bearer ${token}`
@@ -74,8 +75,9 @@ export default Plugin.define({
         await notify({ operation: edit ? 'edit' : 'generate', mode, references, background: request.background });
         if (request.prompt === 'synthetic cancellation') {
           return new Response(new ReadableStream<Uint8Array>({
+            pull() { return notify({ operation: 'awaiting-cancel' }); },
             cancel() { return notify({ operation: 'cancelled' }); },
-          }));
+          }, { highWaterMark: 0 }));
         }
         if (request.prompt === 'synthetic inflight') {
           const released = await original(`${origin}/image-release`, { signal: init?.signal, redirect: 'error' });

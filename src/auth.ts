@@ -6,11 +6,7 @@ export type Connections = Pick<Plugin.Context["integration"]["connection"], "act
 const loginHelp = "Connect OpenAI with a Codex browser or device login in /connect. API keys and Sign in with ChatGPT plan-sharing are not supported."
 
 export function createAuthResolver(connections: Connections): () => Promise<CodexAuth> {
-  let pending: Promise<CodexAuth> | undefined
-  return () => {
-    pending ??= resolveAuth(connections).finally(() => { pending = undefined })
-    return pending
-  }
+  return () => resolveAuth(connections)
 }
 
 async function resolveAuth(connections: Connections): Promise<CodexAuth> {
@@ -32,7 +28,7 @@ async function resolveAuth(connections: Connections): Promise<CodexAuth> {
   ) {
     throw new Error(loginHelp)
   }
-  if (!credential.access.trim() || /[\r\n]/.test(credential.access) || !Number.isFinite(credential.expires) || credential.expires <= Date.now()) {
+  if (!credential.access.trim() || /[\r\n]/.test(credential.access) || !Number.isFinite(credential.expires) || (credential.expires !== 0 && credential.expires <= Date.now())) {
     throw new Error(`OpenCode returned an empty or expired Codex credential. ${loginHelp}`)
   }
   const accountID = credential.metadata?.accountID

@@ -134,6 +134,16 @@ test("writer revalidates when an output ancestor changes after resolution", asyn
   await assert.rejects(lstat(join(outside, "nested")), { code: "ENOENT" });
 });
 
+test("writer requires the approved canonical output even inside the session", async t => {
+  const { root } = await workspace(t);
+  const approved = await resolveOutputPath(root, "pending/nested/image.png");
+  const other = join(root, "different");
+  await mkdir(other);
+  if (!(await link(t, other, join(root, "pending")))) return;
+  await assert.rejects(writeImage(root, approved, png, signal()), /changed after approval/);
+  await assert.rejects(lstat(join(other, "nested")), { code: "ENOENT" });
+});
+
 test("existing and dangling output symlinks are never replaced", async (t) => {
   const { root } = await workspace(t);
   const target = join(root, "target");

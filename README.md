@@ -4,7 +4,7 @@ Generate and edit images in OpenCode using either your ChatGPT subscription or t
 
 ## Install
 
-Targets OpenCode 2.2.5. Use Node.js 24+ and npm for this checkout:
+Targets OpenCode 2.3.2. Use Node.js 24+ and npm for this checkout:
 
 ```sh
 npm ci --ignore-scripts
@@ -74,7 +74,7 @@ This is an unofficial integration with the private Codex backend. It can change 
 
 Set `OPENAI_API_KEY` in the environment of the OpenCode server. OpenCode expands the placeholder in plugin configuration. A literal key in `options.apiKey` also works, but keep that configuration private and never commit it. No automatic key discovery or OAuth fallback is performed. Invalid configuration (including `api` mode without a usable key) disables both image tools and writes a sanitized warning to the server log. The plugin remains loaded but inert, so OpenCode cannot restore the previous mode after a configuration error.
 
-`options.defaults` accepts the API tool's generation parameters listed below. Caller arguments override these defaults; file paths and prompts are supplied per call. In `chatgpt` mode, API defaults do not affect its limited tool.
+`options.defaults` accepts the API tool's generation parameters listed below. Caller arguments override these defaults; file paths and prompts are supplied per call. Configured `user` and `safety_identifier` values are sent to the Images API, not advertised to the chat model. In `chatgpt` mode, API defaults do not affect its limited tool.
 
 Callers can pass `null` to clear optional configured `output_compression`, `moderation`, `input_fidelity`, `safety_identifier`, or `user` values. For example, clear `moderation` for editing or clear JPEG compression when changing output to PNG. Null is removed locally, not sent to OpenAI.
 
@@ -180,7 +180,8 @@ Transport is nonstreaming: the tool returns final images, not partial previews. 
 
 ## Safety and previews
 
-- Prompts and reference images are uploaded to OpenAI. Generation approval uses `chatgpt_image` or `openai_image` with the requested model ID as its resource (for example `gpt-image-2.5-sunburst`). Output writes separately require `edit` on each path; inputs require `read` or `webfetch`. Generation rules using `resource: "*"` remain valid; path-specific generation rules must use model IDs instead. Keep path restrictions under `edit`.
+- Prompts and reference images are uploaded to OpenAI. Generation approval uses `chatgpt_image` or `openai_image` with the requested model ID. Output writes separately require `edit`; inputs require `read` or `webfetch`. For local files the plugin checks OpenCode's slash-separated path relative to the session when internal, as well as the canonical absolute path. A deny on either applies. If your rules deny by default, allow both forms for the files you intend to use. Outputs are not redirected to a different canonical path after approval.
+- **Allow always** for a local file proposes only its canonical absolute path. An explicit `ask` on the relative path can still prompt on later calls.
 - Requests stop waiting after five minutes or cancellation. Remote work may still complete and incur allowance usage or API charges. Never automatically retry an ambiguous failure.
 - API responses are capped at 256 MiB, decoded images at 32 MiB each. If a later file write fails, already saved images remain and their paths are reported.
 - Results distinguish requested settings from validated provider-reported settings and token usage, when available. Missing usage is unknown, not zero. No dollar charge, subscription balance, or serving-model identity is inferred.

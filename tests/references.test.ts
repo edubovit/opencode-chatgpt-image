@@ -6,7 +6,7 @@ import type { IncomingHttpHeaders, IncomingMessage } from "node:http";
 import https from "node:https";
 import type { RequestOptions } from "node:https";
 import { tmpdir } from "node:os";
-import { dirname, join } from "node:path";
+import { dirname, join, parse } from "node:path";
 import { PassThrough } from "node:stream";
 import { setImmediate } from "node:timers/promises";
 import { test } from "node:test";
@@ -93,14 +93,15 @@ test("local preflight is canonical and local reads request permission before rea
   const path = join(root, "image.data");
   await writeFile(path, png);
   const reference = await prepareReference(root, "image.data", false);
-  assert.deepEqual(reference, { kind: "file", path, directory: root, external: false });
+  const absolute = path.replaceAll("\\", "/");
+  assert.deepEqual(reference, { kind: "file", path, directory: root, external: false, resources: ["image.data", absolute] });
   assert.equal(describeReference(reference), path);
   const permissions: unknown[] = [];
-  const image = await readReference(reference, signal(), limit, async (action, resources) => {
-    permissions.push([action, resources]);
+  const image = await readReference(reference, signal(), limit, async (action, resources, save) => {
+    permissions.push([action, resources, save]);
     await writeFile(path, webp);
   });
-  assert.deepEqual(permissions, [["read", [path]]]);
+  assert.deepEqual(permissions, [["read", ["image.data", absolute], [absolute]]]);
   assert.deepEqual(image, { bytes: webp, mime: "image/webp", name: "image.data" });
 });
 
@@ -111,13 +112,38 @@ test("external files require the opt-in and both canonical directory and file pe
   await assert.rejects(prepareReference(root, path, false), /within the session directory/);
   await assert.rejects(prepareReference(root, "../outside/image.png", false), /within the session directory/);
   const reference = await prepareReference(root, path, true);
-  assert.deepEqual(reference, { kind: "file", path, directory: root, external: true });
+  const absolute = path.replaceAll("\\", "/");
+  assert.deepEqual(reference, { kind: "file", path, directory: root, external: true, resources: [absolute] });
   const permissions: unknown[] = [];
   await readReference(reference, signal(), limit, async (action, resources) => { permissions.push([action, resources]); });
-  assert.deepEqual(permissions, [["external_directory", [join(dirname(path), "*").replaceAll("\\", "/")]], ["read", [path]]]);
+  assert.deepEqual(permissions, [["external_directory", [join(dirname(path), "*").replaceAll("\\", "/")]], ["read", [absolute]]]);
   if (!(await link(t, outside, join(root, "alias")))) return;
   await assert.rejects(prepareReference(root, "alias/image.png", false), /within the session directory/);
-  assert.deepEqual(await prepareReference(root, "alias/image.png", true), reference);
+  assert.deepEqual(await prepareReference(root, "alias/image.png", true), { ...reference, resources: ["alias/image.png", absolute] });
+});
+
+test("worktree siblings use session-relative read rules without relaxing the external gate", async t => {
+  const { root, outside } = await workspace(t);
+  const path = join(outside, "sibling.png");
+  await writeFile(path, Buffer.from("must not read"));
+  const relative = "../outside/sibling.png";
+  const absolute = path.replaceAll("\\", "/");
+  await assert.rejects(prepareReference(root, relative, false, dirname(root)), /within the session directory/);
+  const reference = await prepareReference(root, path, true, dirname(root));
+  for (const denied of [relative, absolute]) {
+    const actions: string[] = [];
+    await assert.rejects(readReference(reference, signal(), limit, async (action, resources, save) => {
+      actions.push(action);
+      if (action === "read") {
+        assert.deepEqual(save, [absolute]);
+        if (resources.includes(denied)) throw new Error("sibling denied");
+      }
+    }), /sibling denied/);
+    assert.deepEqual(actions, ["external_directory", "read"]);
+  }
+  const external = await prepareReference(root, path, true, parse(root).root);
+  assert.equal(external.kind, "file");
+  assert.deepEqual(external.resources, [absolute]);
 });
 
 test("denied external permission never attempts read permission or reads bytes", async t => {
@@ -143,6 +169,22 @@ test("canonical file paths are revalidated after permission even with external o
     await rename(folder, join(root, "moved"));
     await link(t, outside, folder);
   }), /within the session directory|path changed/);
+});
+
+test("an internal link checks both relative names but saves only the canonical absolute file", async t => {
+  const { root } = await workspace(t);
+  const folder = join(root, "files");
+  const path = join(folder, "photo.png");
+  await mkdir(folder);
+  await writeFile(path, png);
+  if (!(await link(t, folder, join(root, "alias")))) return;
+  const reference = await prepareReference(root, "alias\\photo.png", false);
+  const absolute = path.replaceAll("\\", "/");
+  await readReference(reference, signal(), limit, async (action, resources, save) => {
+    assert.equal(action, "read");
+    assert.deepEqual(resources, ["alias/photo.png", "files/photo.png", absolute]);
+    assert.deepEqual(save, [absolute]);
+  });
 });
 
 test("network filesystem paths are rejected even with opt-in", async t => {

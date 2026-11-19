@@ -103,13 +103,15 @@ test("request-local attachment lists respect toggles, session scope and sanitize
   assert.equal(await request("ses_a", "context"), "")
   assert.equal(f.contextReads, 0)
   await enable("ses_a")
-  for (const hook of ["context", "compaction", "generate"]) {
+  for (const hook of ["context", "generate"]) {
     const description = await request("ses_a", hook)
     assert.match(description, /attachment:msg_ses_a:1/)
     for (const secret of ["private text", "private bytes", "private name"]) assert.equal(description.includes(secret), false)
     assert.equal(await request("ses_b", hook), "")
   }
   const reads = f.contextReads
+  assert.equal(await request("ses_a", "compaction"), f.catalog.get("chatgpt_image")!.description)
+  assert.equal(await request("ses_b", "compaction"), "")
   assert.equal(await request("ses_a", "context", false), "")
   assert.equal(f.contextReads, reads)
   await enable("ses_error")

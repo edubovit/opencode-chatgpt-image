@@ -62,6 +62,7 @@ async function fixture(t: TestContext, defaults: Record<string, unknown> = {}, o
   const lifetime = new AbortController()
   const noOAuth = async () => { oauthReads++; throw new Error("API mode must not read host OAuth") }
   const ctx: ImageContext = {
+    location: { directory, project: { id: "project_test", directory } },
     session: { async context() { return [] }, async get() { return {
       id: "ses_test", projectID: "project_test", location: { directory: location },
       cost: 0, tokens: { input: 0, output: 0, reasoning: 0, cache: { read: 0, write: 0 } },
@@ -100,7 +101,9 @@ test("API defaults use paid generation without host OAuth or exposing the key", 
     assert.equal(String(url), "https://api.openai.com/v1/images/generations")
     assert.deepEqual(f.permissions.map(input => input.action), ["openai_image", "edit"])
     assert.deepEqual(f.permissions[0]?.resources, ["gpt-image-2.6-sunburst"])
-    assert.deepEqual(f.permissions[1]?.resources, [join(f.directory, defaultInput.output_path)])
+    const absolute = join(f.directory, defaultInput.output_path).replaceAll("\\", "/")
+    assert.deepEqual(f.permissions[1]?.resources, [defaultInput.output_path, absolute])
+    assert.deepEqual(f.permissions[1]?.save, [absolute])
     assert.deepEqual(JSON.parse(String(init?.body)), {
       prompt: defaultInput.prompt, model: "gpt-image-2.6-sunburst", quality: "max", size: "3840x2160",
       output_format: "png", n: 1, background: "auto",
@@ -117,6 +120,20 @@ test("API defaults use paid generation without host OAuth or exposing the key", 
   assert.ok(Array.isArray(result.content))
   assert.equal(result.content[1]?.type, "file")
   assert.equal(JSON.stringify([f.tool(), result, f.updates, f.permissions]).includes(key), false)
+})
+
+test("configured end-user identifiers are private to the image request", async t => {
+  const identifiers = { user: "synthetic-end-user", safety_identifier: "synthetic-private-identifier" }
+  const f = await fixture(t, identifiers)
+  f.fetch(async (_, init) => {
+    const body = JSON.parse(String(init?.body))
+    assert.equal(body.user, identifiers.user)
+    assert.equal(body.safety_identifier, identifiers.safety_identifier)
+    return Response.json({ data: [{ b64_json: png.toString("base64") }] })
+  })
+  const result = await f.run()
+  const visible = JSON.stringify([f.tool(), result, f.updates, f.permissions])
+  for (const id of Object.values(identifiers)) assert.ok(!visible.includes(id))
 })
 
 test("reference calls with inherited moderation receive exact guidance and null resolves it", async t => {
@@ -221,7 +238,7 @@ test("external references are enabled by default but can be disabled without all
   const f = await fixture(t)
   await f.run({ ...defaultInput, reference_images: [reference] })
   assert.deepEqual(f.permissions.map(input => input.action), ["openai_image", "edit", "external_directory", "read"])
-  assert.deepEqual(f.permissions.at(-1)?.resources, [reference])
+  assert.deepEqual(f.permissions.at(-1)?.resources, [reference.replaceAll("\\", "/")])
   assert.equal(f.requests, 1)
   await assert.rejects(f.run({ prompt: "Test", output_path: join(outside, "new.png") }))
   assert.equal(f.requests, 1)
@@ -278,7 +295,10 @@ test("caller parameters override configured defaults and n images get distinct a
     assert.equal(request.size, "3840x2160")
     assert.equal(request.n, 3)
     assert.equal(request.background, "transparent")
-    assert.deepEqual(f.permissions.at(-1)?.resources, ["result.png", "result-2.png", "result-3.png"].map(path => join(f.directory, path)))
+    const names = ["result.png", "result-2.png", "result-3.png"]
+    const absolute = names.map(path => join(f.directory, path).replaceAll("\\", "/"))
+    assert.deepEqual(f.permissions.at(-1)?.resources, names.flatMap((name, i) => [name, absolute[i]]))
+    assert.deepEqual(f.permissions.at(-1)?.save, absolute)
     return Response.json({ data: Array.from({ length: 3 }, () => ({ b64_json: png.toString("base64") })) })
   })
   const result = await f.run({ prompt: "Test", output_path: "result.png", model: "gpt-image-2.5-sunburst", quality: "max", size: "3840x2160", n: 3, background: "transparent" })
@@ -298,6 +318,16 @@ for (const existing of ["result.png", "result-2.png", "result-3.png"]) {
     assert.equal(await readFile(join(f.directory, existing), "utf8"), "keep")
   })
 }
+
+test("a relative deny on the second output blocks the whole API batch", async t => {
+  const f = await fixture(t)
+  f.permission(async input => {
+    if (input.action === "edit" && input.resources.includes("output/new-2.png")) throw new Error("second output denied")
+  })
+  await assert.rejects(f.run({ ...defaultInput, n: 2 }), /second output denied/)
+  assert.equal(f.requests, 0)
+  await assert.rejects(lstat(join(f.directory, "output")), { code: "ENOENT" })
+})
 
 for (const [format, extension, bytes] of [["png", "png", png], ["jpeg", "jpg", jpeg], ["jpeg", "jpeg", jpeg], ["webp", "webp", webp]] as const) {
   test(`saves ${format} as .${extension} with matching attachment MIME`, async t => {
@@ -322,7 +352,11 @@ for (const overlay of ["mask", "markup"] as const) for (const model of ["gpt-ima
     f.fetch(async (url, init) => {
       assert.equal(String(url), "https://api.openai.com/v1/images/edits")
       assert.deepEqual(f.permissions.map(input => input.action), ["openai_image", "edit", "read", "read"])
-      assert.deepEqual(f.permissions.filter(input => input.action === "read").flatMap(input => input.resources), ["reference.png", "overlay.png"].map(name => join(f.directory, name)))
+      for (const [i, name] of ["reference.png", "overlay.png"].entries()) {
+        const absolute = join(f.directory, name).replaceAll("\\", "/")
+        assert.deepEqual(f.permissions[i + 2]?.resources, [name, absolute])
+        assert.deepEqual(f.permissions[i + 2]?.save, [absolute])
+      }
       assert.ok(init?.body instanceof FormData)
       const image = init.body.get("image[]")
       const mask = init.body.get(overlay)
@@ -351,7 +385,7 @@ test("accepts sixteen references and authorizes each read after generation and o
   const spy = t.mock.method(prototype, "read", async function (this: FileHandle, ...args: unknown[]) {
     assert.deepEqual(f.permissions.slice(0, 2).map(input => input.action), ["openai_image", "edit"])
     assert.ok(f.permissions.slice(2).every(input => input.action === "read"))
-    assert.deepEqual(f.permissions.at(-1)?.resources, [join(f.directory, "reference.png")])
+    assert.deepEqual(f.permissions.at(-1)?.resources, ["reference.png", join(f.directory, "reference.png").replaceAll("\\", "/")])
     return Reflect.apply(read, this, args)
   })
   f.fetch(async (_, init) => {

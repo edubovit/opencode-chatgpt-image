@@ -141,10 +141,12 @@ export async function readReferenceImage(path: string, signal: AbortSignal): Pro
 export async function writeImage(directory: string, path: string, bytes: Buffer, signal: AbortSignal, format = "png"): Promise<void> {
   signal.throwIfAborted();
   const resolved = await resolveOutputPath(directory, path, format);
+  if (resolved !== resolve(directory, path)) throw new Error("Output path changed after approval. Do not automatically retry generation.");
   signal.throwIfAborted();
   await mkdir(dirname(resolved), { recursive: true });
   signal.throwIfAborted();
   const target = await resolveOutputPath(directory, resolved, format);
+  if (target !== resolved) throw new Error("Output path changed after approval. Do not automatically retry generation.");
   signal.throwIfAborted();
   const file = await open(target, "wx");
   let identity: BigIntStats | undefined;

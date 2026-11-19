@@ -1,10 +1,11 @@
+import { realpath } from "node:fs/promises"
 import { basename, extname } from "node:path"
 import type { Info } from "@opencode/plugin/promise/tool"
 import { apiParameterProperties, clearableApiParameters, resolveApiParameters, type PluginConfig } from "./config.ts"
 import { generateApiImages, type ImageUpload } from "./openai.ts"
 import { resolveOutputPath, writeImage } from "./files.ts"
-import { prepareReference, readReference, type Reference } from "./references.ts"
-import { waitFor, type ImageContext } from "./tool.ts"
+import { fileResources, fileSave, prepareReference, readReference, type Reference } from "./references.ts"
+import { sessionWorktree, waitFor, type ImageContext } from "./tool.ts"
 import { ImageRequestError } from "./image-response.ts"
 import { referenceAdvice } from "./attachments.ts"
 
@@ -36,7 +37,7 @@ export function createApiImageTool(ctx: ImageContext, lifetime: AbortSignal, con
     ...(clearableApiParameters.includes(key) ? {
       anyOf: [schema, { type: "null" as const }], description: `${schema.description} Pass null to clear a configured default.`,
     } : schema),
-    ...(config.defaults[key] === undefined ? {} : {
+    ...(config.defaults[key] === undefined || key === "user" || key === "safety_identifier" ? {} : {
       default: config.defaults[key], description: `${schema.description} Configured default: ${JSON.stringify(config.defaults[key])}.${clearableApiParameters.includes(key) ? " Pass null to clear it." : ""}`,
     }),
   }]))
@@ -70,20 +71,22 @@ export function createApiImageTool(ctx: ImageContext, lifetime: AbortSignal, con
       try {
         const session = await waitFor(signal, () => ctx.session.get({ sessionID: call.sessionID }))
         const directory = session.location.directory
+        const worktree = sessionWorktree(ctx.location, session)
+        const root = await realpath(directory)
         const extension = extname(input.output_path)
         const paths = Array.from({ length: n }, (_, i) => i === 0 ? input.output_path : `${input.output_path.slice(0, -extension.length)}-${i + 1}${extension}`)
         const outputs = await Promise.all(paths.map(path => resolveOutputPath(directory, path, format)))
-        const prepare = (path: string) => prepareReference(directory, path, config.allowExternalReferences ?? true)
+        const prepare = (path: string) => prepareReference(directory, path, config.allowExternalReferences ?? true, worktree)
         const references = await Promise.all(input.references.map(prepare))
         const mask = input.mask ? await prepare(input.mask) : undefined
         const markup = input.markup ? await prepare(input.markup) : undefined
-        const assert = (action: string, resources: string[]) => waitFor(signal, () => ctx.permission.assert({
+        const assert = (action: string, resources: string[], save = resources) => waitFor(signal, () => ctx.permission.assert({
           sessionID: call.sessionID, agent: call.agent, source: { type: "tool", messageID: call.messageID, id: call.id },
-          action, resources, save: resources,
+          action, resources, save,
           ...(action === "openai_image" ? { metadata: { description: format === "svg" ? "Billed OpenAI API image request plus SVG authoring-model charges." : "Billed OpenAI API image request.", model: parameters.model, quality: parameters.quality, size: parameters.size, n, output_format: format, ...controls } } : {}),
         }))
         await assert("openai_image", [String(parameters.model), ...(format === "svg" ? [String(parameters.svg_model)] : [])])
-        await assert("edit", outputs)
+        await assert("edit", outputs.flatMap((output, i) => fileResources(directory, worktree, root, paths[i]!, output)), fileSave(outputs))
         const images: ImageUpload[] = []
         const overlays: { mask?: ImageUpload; markup?: ImageUpload } = {}
         let uploadBytes = 0
@@ -104,7 +107,7 @@ export function createApiImageTool(ctx: ImageContext, lifetime: AbortSignal, con
         }
         const checkLocation = async () => {
           const current = await waitFor(signal, () => ctx.session.get({ sessionID: call.sessionID }))
-          if (current.location.directory !== directory) throw new Error("The session moved. No further output will be written; do not automatically retry.")
+          if (current.location.directory !== directory || current.projectID !== session.projectID) throw new Error("The session moved. No further output will be written; do not automatically retry.")
           signal.throwIfAborted()
         }
         await checkLocation()

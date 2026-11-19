@@ -1,6 +1,6 @@
 import { execFileSync, spawn } from "node:child_process"
-import { mkdtemp, mkdir, readFile, writeFile } from "node:fs/promises"
-import { join, resolve } from "node:path"
+import { mkdtemp, mkdir, readFile, realpath, writeFile } from "node:fs/promises"
+import { dirname, join, resolve } from "node:path"
 import { tmpdir } from "node:os"
 import { setTimeout as delay } from "node:timers/promises"
 import { fileURLToPath, pathToFileURL } from "node:url"
@@ -9,8 +9,9 @@ if (!process.argv.includes("--approved")) {
   throw new Error("This test spends Codex subscription quota. Get account-owner approval, then run with --approved.")
 }
 
-const root = fileURLToPath(new URL("../", import.meta.url))
-const executable = process.env.OPENCODE_BIN ?? "opencode"
+const root = await realpath(fileURLToPath(new URL("../", import.meta.url)))
+const executable = process.env.OPENCODE_BIN ?? (process.platform === "win32"
+  ? join(dirname(process.execPath), "node_modules", "@opencode", "cli", "bin", "opencode.exe") : "opencode")
 const temp = join(tmpdir(), "opencode")
 await mkdir(temp, { recursive: true })
 const directory = await mkdtemp(join(temp, "chatgpt-image-live-"))
@@ -25,6 +26,9 @@ await writeFile(join(directory, "opencode.json"), JSON.stringify({
       permissions: [
         { action: "*", resource: "*", effect: "deny" },
         { action: "chatgpt_image", resource: "*", effect: "allow" },
+        { action: "read", resource: "generated.png", effect: "allow" },
+        { action: "edit", resource: "generated.png", effect: "allow" },
+        { action: "edit", resource: "edited.png", effect: "allow" },
         { action: "read", resource: directory.replaceAll("\\", "/") + "/**", effect: "allow" },
         { action: "edit", resource: directory.replaceAll("\\", "/") + "/**", effect: "allow" },
       ],
@@ -37,8 +41,15 @@ while (true) {
   const catalog = JSON.parse(execFileSync(executable, ["api", "get", `/api/plugin?location[directory]=${encodeURIComponent(directory)}`], {
     cwd: directory, encoding: "utf8", timeout: 30_000, windowsHide: true,
   }))
-  const plugin = catalog.data?.find((entry: { id?: string }) => entry.id === "opencode-chatgpt-image")
-  if (plugin?.state?.status === "active") break
+  const matches = catalog.data?.filter((entry: { id?: string }) => entry.id === "opencode-chatgpt-image") ?? []
+  const plugin = matches[0]
+  if (plugin?.state?.status === "active") {
+    const source = plugin.source?.type === "local" && await realpath(plugin.source.path)
+    if (matches.length !== 1 || (source !== root && source !== join(root, "index.ts"))) {
+      throw new Error("A different or duplicate plugin is active. Live smoke stopped before creating a session.")
+    }
+    break
+  }
   if (plugin?.state?.status === "failed" || Date.now() >= activationDeadline) {
     throw new Error(`Plugin did not activate: ${JSON.stringify(plugin?.state ?? "not discovered")}`)
   }

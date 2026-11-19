@@ -23,7 +23,7 @@
     "smoke:live": "node scripts/live-smoke.ts"
   },
   "dependencies": {
-    "@opencode/plugin": "2.2.5",
+    "@opencode/plugin": "2.3.2",
     "saxes": "6.0.0"
   },
   "devDependencies": {

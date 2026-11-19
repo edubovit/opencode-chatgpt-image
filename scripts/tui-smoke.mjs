@@ -13,6 +13,7 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 const repository = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 assert(process.argv.length <= 3 && !process.argv[2]?.startsWith('--'), 'Usage: node scripts/tui-smoke.mjs [pluginDirectory]');
 const pluginDirectory = resolve(process.argv[2] ?? repository);
+const baseline = JSON.parse(await readFile(join(repository, 'package.json'), 'utf8')).dependencies['@opencode/plugin'];
 const modules = process.env.OPENCODE_TUI_TEST_MODULES;
 assert(modules, 'Set OPENCODE_TUI_TEST_MODULES to an existing node_modules directory containing @lydell/node-pty and @xterm/headless. This harness does not install dependencies.');
 const require = createRequire(join(resolve(modules), '__image_tui_smoke__.cjs'));
@@ -148,7 +149,7 @@ async function palette(title) {
 try {
   await Promise.all(['workspace', 'home', 'config', 'data', 'state', 'cache', 'temp', 'programdata', 'appdata', 'localappdata'].map(name => mkdir(join(root, name))));
   const manifest = JSON.parse(await readFile(join(repository, 'node_modules', '@opencode', 'plugin', 'package.json'), 'utf8'));
-  assert.equal(manifest.version, '2.2.5', 'Harness baseline requires @opencode/plugin 2.2.5.');
+  assert.equal(manifest.version, baseline, 'Installed @opencode/plugin differs from the pinned baseline.');
   provider.listen(0, '127.0.0.1');
   await once(provider, 'listening');
   const origin = `http://127.0.0.1:${provider.address().port}`;
@@ -197,7 +198,7 @@ try {
   host.stderr.on('data', capture);
   await until(() => hostURL, 'Private host startup timed out.');
   const info = await api('/api/info');
-  assert.equal(info.version, '2.2.5');
+  assert.equal(info.version, baseline, 'Private host differs from the pinned plugin SDK version.');
   assert.equal(info.pid, host.pid);
   assert(resolve(info.paths.tmp).startsWith(root + sep), 'Host temporary path is not isolated.');
   stage = 'synthetic network guard';
@@ -310,4 +311,4 @@ try {
   await cleanup(() => rm(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 }));
 }
 
-if (passed) console.log('SYNTHETIC ONLY — actual OpenCode 2.2.5 TUI: Ctrl+P Enable, Status, Disable, Status preserve the drafted prompt; exact session-scoped OFF/ON status and visible feedback verified; draft remains editable; zero model/image requests, history/inbox changes or saved credentials; owned TUI/host and temporary state cleaned up. Screens and raw VT: output/tui-smoke/.');
+if (passed) console.log(`SYNTHETIC ONLY — actual OpenCode ${baseline} TUI: Ctrl+P Enable, Status, Disable, Status preserve the drafted prompt; exact session-scoped OFF/ON status and visible feedback verified; draft remains editable; zero model/image requests, history/inbox changes or saved credentials; owned TUI/host and temporary state cleaned up. Screens and raw VT: output/tui-smoke/.`);

@@ -1,17 +1,28 @@
-import { basename } from "node:path"
+import { realpath } from "node:fs/promises"
+import { basename, relative } from "node:path"
 import type { Plugin } from "@opencode/plugin"
 import type { Info } from "@opencode/plugin/promise/tool"
 import { createAuthResolver, type Connections } from "./auth.ts"
 import { generateImage } from "./codex.ts"
 import { resolveOutputPath, writeImage } from "./files.ts"
-import { prepareReference, readReference } from "./references.ts"
+import { fileResources, fileSave, prepareReference, readReference } from "./references.ts"
 import { ImageRequestError } from "./image-response.ts"
 import { referenceAdvice } from "./attachments.ts"
 
 export type ImageContext = {
+  location: { directory: string; project: { id: string; directory: string } }
   integration: { connection: Connections }
   permission: Pick<Plugin.Context["permission"], "assert">
   session: Pick<Plugin.Context["session"], "get" | "context">
+}
+
+type ImageSession = Awaited<ReturnType<ImageContext["session"]["get"]>>
+
+export function sessionWorktree(location: ImageContext["location"], session: ImageSession) {
+  if (relative(location.directory, session.location.directory) !== "" || location.project.id !== session.projectID) {
+    throw new Error("The image tool location does not match the session. No image request was made.")
+  }
+  return location.project.directory
 }
 
 type ImageInput = {
@@ -92,19 +103,21 @@ export function createImageTool(
         signal.throwIfAborted()
         const session = await waitFor(signal, () => ctx.session.get({ sessionID: call.sessionID }))
         const directory = session.location.directory
+        const worktree = sessionWorktree(ctx.location, session)
+        const root = await realpath(directory)
         const output = await resolveOutputPath(directory, input.output_path)
-        const references = await Promise.all(input.reference_images.map(path => prepareReference(directory, path, allowExternalReferences)))
-        const assert = (action: string, resources: string[], metadata?: Record<string, unknown>) => waitFor(signal, () => ctx.permission.assert({
+        const references = await Promise.all(input.reference_images.map(path => prepareReference(directory, path, allowExternalReferences, worktree)))
+        const assert = (action: string, resources: string[], save = resources, metadata?: Record<string, unknown>) => waitFor(signal, () => ctx.permission.assert({
           sessionID: call.sessionID,
           agent: call.agent,
           source: { type: "tool", messageID: call.messageID, id: call.id },
           action,
           resources,
-          save: resources,
+          save,
           ...(metadata === undefined ? {} : { metadata }),
         }))
-        await assert("chatgpt_image", ["gpt-image-2"], { description: "Send prompt and reference images to OpenAI; consumes Codex allowance.", referenceCount: references.length, output_path: output })
-        await assert("edit", [output])
+        await assert("chatgpt_image", ["gpt-image-2"], undefined, { description: "Send prompt and reference images to OpenAI; consumes Codex allowance.", referenceCount: references.length, output_path: output })
+        await assert("edit", fileResources(directory, worktree, root, input.output_path, output), fileSave([output]))
         signal.throwIfAborted()
         const images: string[] = []
         let attachments: ReturnType<ImageContext["session"]["context"]> | undefined
@@ -118,7 +131,7 @@ export function createImageTool(
         const checkLocation = async () => {
           signal.throwIfAborted()
           const current = await waitFor(signal, () => ctx.session.get({ sessionID: call.sessionID }))
-          if (current.location.directory !== directory) {
+          if (current.location.directory !== directory || current.projectID !== session.projectID) {
             throw new Error("The session moved during image generation. No output was written; do not automatically retry.")
           }
           signal.throwIfAborted()

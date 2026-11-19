@@ -20,7 +20,7 @@ The package exports TypeScript source directly for OpenCode's plugin runtime. No
 
 ## Terminal regression
 
-`scripts/tui-smoke.mjs` drives an isolated OpenCode 2.2.5 TUI through a real PTY. The Windows test uses external `@lydell/node-pty` 1.2.0-beta.18 and `@xterm/headless` 6.0.0 modules; these are not plugin dependencies. Set `OPENCODE_TUI_TEST_MODULES` to an existing `node_modules` directory containing them. The harness does not install packages. Replace the placeholder below with that directory:
+`scripts/tui-smoke.mjs` drives the target OpenCode TUI through a real PTY. The Windows test uses external `@lydell/node-pty` 1.2.0-beta.18 and `@xterm/headless` 6.0.0 modules; these are not plugin dependencies. Set `OPENCODE_TUI_TEST_MODULES` to an existing `node_modules` directory containing them. The harness does not install packages. Replace the placeholder below with that directory:
 
 ```powershell
 $env:OPENCODE_TUI_TEST_MODULES = '<test-tools>/node_modules'
@@ -37,7 +37,7 @@ node scripts/tui-smoke.mjs
 npm run smoke:live -- --approved
 ```
 
-The live harness uses the managed OpenCode service and its active OpenAI login. It creates a separate temporary project and a restricted agent, asks `openai/gpt-6-astra` for one generation and one reference edit, and checks the resulting PNG files. It does not modify global configuration or restart the service. It retains the temporary project, images, and OpenCode sessions for inspection and prints the image paths. Stop on any failure; do not automatically retry an ambiguous request.
+The live harness uses the managed OpenCode service and its active OpenAI login. It checks that the test checkout is the only active copy of this plugin at the temporary project before creating a session; a global registration for a different checkout can prevent this test. A restricted agent asks `openai/gpt-6-astra` for one generation and one reference edit and checks the resulting PNG files. The harness does not modify global configuration or restart the service. It retains the temporary project, images, and OpenCode sessions for inspection and prints the image paths. Stop on any failure; do not automatically retry an ambiguous request.
 
 Successful generation establishes account/transport compatibility, not the identity of the serving image model. Actual image quality and whether an edit follows instructions require inspecting the images.
 
@@ -52,7 +52,7 @@ Successful generation establishes account/transport compatibility, not the ident
 - `src/api-tool.ts` implements API-mode permissions, bounded input uploads, local output preflight, generation/edit dispatch, and all returned attachments. API keys remain in the private execution closure, not the schema, tool inputs or result metadata. Partial batch writes are reported without deleting completed outputs.
 - `src/openai.ts` calls only `api.openai.com/v1/images/generations` (JSON) or `images/edits` (multipart). It has no credential lookup, redirects or retries. All supplied authentication comes from plugin configuration. It expects the exact requested image count and format. Requests are limited to 200 MiB, response bodies to 256 MiB, decoded images to 32 MiB each.
 - `src/tool.ts` validates arguments, resolves the invoking session's directory, checks permissions, orchestrates generation, and returns text plus native `type: "file"` image content. It never sets `output` without an output schema.
-- `src/auth.ts` resolves only the active saved OpenAI OAuth connection through the host. It accepts `chatgpt-browser` and `chatgpt-headless`, rejects token-sharing markers, and rechecks the active connection after resolution. Concurrent resolutions within one tool instance are coalesced; credentials are not cached between completed calls. The host owns refresh tokens.
+- `src/auth.ts` resolves only the active saved OpenAI OAuth connection through the host. Each invocation checks the Codex method and token-sharing markers, then rechecks the active account. A zero expiry means the issuer supplied no lifetime; a past nonzero expiry is rejected. OpenCode owns refresh and coordinates it by credential ID. The plugin does not cache tokens or share an account-selection result between calls.
 - `src/codex.ts` makes one request to the fixed `chatgpt.com/backend-api/codex/images/generations` or `images/edits` endpoint. Redirects, alternate hosts, API keys, and automatic retries are disallowed. Request/response bodies are capped at 48 MiB; decoded PNG output at 32 MiB. PNG checks validate structure, not every pixel or CRC.
 - `src/image-response.ts` allowlists reported settings and numeric usage. `ImageRequestError` carries category, phase, outcome, optional HTTP status and bounded retry timing in a sanitized message. Error JSON is capped at 64 KiB and only known codes/types affect classification. Raw provider error messages, causes and arbitrary metadata are discarded. Transport/response failures after dispatch remain ambiguous; retry timing is informational, never an automatic retry instruction.
 - `src/files.ts` validates image bytes, resolves canonical output paths inside the session tree, reads bounded local references, and writes with exclusive creation. Failed writes remove only the newly created file if its identity still matches. Standard Node path checks cannot form a sandbox against hostile concurrent directory replacement.
@@ -61,7 +61,7 @@ Successful generation establishes account/transport compatibility, not the ident
 
 In subscription mode the request label is `gpt-image-2`, matching the Codex client contract. It is recorded as `requested_model`, never as proof of the effective model. `effective_model` remains `null` even if the backend returns an apparent model label. Size and quality are sent as `auto`. API mode forwards explicit model/size/quality under the public API contract; result metadata labels these as requested values rather than independently verified model identity.
 
-Generation permissions use the requested model ID, while edit permissions use output paths. Resolved quality, size and count are approval metadata, not separate resource filters. Reference permissions precede each read; no image-generation request is dispatched until all inputs are authorized and loaded. Optional result `reported` and `usage` fields contain allowlisted validated provider values, never raw response objects. API request-wide usage is included once, not multiplied by batch count. Missing usage and effective model identity remain unknown; no dollar accounting is inferred.
+Generation permissions use model IDs. Local read/edit checks include the host's location-relative, slash-normalized resource for internal paths and the canonical absolute path for compatibility. Link resolution must not drop either the requested-path deny or the canonical-target deny. A project sibling outside the session directory still needs external-reference approval even if OpenCode treats it as worktree-internal. Output authorization is tied to the preflight canonical target, not merely to any location inside the session. Resolved quality, size and count are approval metadata, not separate resource filters. Reference permissions precede each read; no image-generation request is dispatched until all inputs are authorized and loaded. Optional result `reported` and `usage` fields contain allowlisted validated provider values, never raw response objects. API request-wide usage is included once, not multiplied by batch count. Missing usage and effective model identity remain unknown; no dollar accounting is inferred.
 
 SVG additionally requires explicit `svg_model`. The tool requests `openai_image` approval for both model IDs and includes the authoring model in approval/result metadata. Transport maps the scalar plugin control to JSON `svg: { model }`, never sends a top-level `svg_model`, and rejects it on other formats. The live API requires this field even though the published generation guide and OpenAPI schema omit it. `gpt-6-astra` is a verified authoring model, not a fallback or an exhaustive allowlist. Authoring-model charges are additional. Config can carry SVG-specific defaults; operation-specific validation requires the authoring model for SVG and null-clearing for other formats.
 
@@ -69,7 +69,9 @@ HTTP 400/422 failures use `invalid_request`. Bounded error-body parsing retains 
 
 Attachment read resources are exact `attachment:msg_...:1` strings, not filesystem paths. Wildcard `read` rules cover them; path-only rules do not. Approval to read an attachment is separate from generation/upload and output-write approval. Host hydration may materialize all active-context attachment bytes before plugin per-image validation; the public API does not provide a bounded per-attachment read on this plugin context. No plugin temporary files are needed. The synthetic host smoke submits inline attachments, obtains handles from the actual provider-facing tool description, verifies exact edit-upload bytes mixed with a local reference, and rejects a foreign-session handle. Unit tests cover limits, permission denial, missing/unsupported data, cancellation, manifest bounds and hidden-tool discovery.
 
-Generation remains foreground. The public plugin API does not expose native durable jobs or late file attachments on completed tool calls; this implementation does not import private services or simulate a durable job system.
+Attachment discovery runs on primary and `generate` requests only. The toggle still filters the tool during compaction, but the compaction request receives no attachment list: its captured prefix may differ from the current session context.
+
+Generation remains foreground. The plugin returns files on the original tool result; it does not import private services or simulate a durable job system.
 
 Mask uploads preserve PNG bytes, including hidden RGB and transparent alpha, without normalization or inversion. The transport regression round-trips a transparent RGBA mask through actual multipart serialization for both 2.6 variants. A valid response may still contain a black-filled region instead of the requested edit. Guidance recommends markup when appropriate, but no automatic conversion, alternate transport/model, extra paid request, output compositing or semantic-success claim is introduced. Diagnose visual failures separately from upload correctness; HTTP 200 and structurally valid PNG bytes are not visual acceptance tests.
 
@@ -81,10 +83,10 @@ Permission errors propagate unchanged. Cancellation stops waiting for host permi
 
 ## Evidence and compatibility
 
-The runtime dependency `@opencode/plugin` is pinned to 2.2.5. Do not infer broad V1/V2 compatibility from a passing unit suite; exercise the production entrypoint on every host version claimed as supported. Keep live services and test servers separate, and freeze source while installed-host tests run to avoid reload races.
+The runtime dependency `@opencode/plugin` is pinned to 2.3.2. The synthetic server and TUI harnesses check their private host against that pin. Child-session checks wait for the child's completion report and the resulting parent turn before measuring whether `/images` sends a model request. Keep live services and test servers separate, and freeze source while installed-host tests run to avoid reload races.
 
-- [V2 plugin API](https://opencode.ai/v2/docs/build/plugins)
-- [Pinned host credential resolution](https://github.com/anomalyco/opencode/blob/68bc26b7da1990ce10ffecfbc1e09eb13aa5d824/packages/core/src/integration.ts)
+- [V2 plugin API](https://opencode.ai/docs/build/plugins)
+- [Pinned host credential resolution](https://github.com/anomalyco/opencode/blob/c0ad18b402eb2827fc1ee71c171b1177b3fc02d1/packages/core/src/integration.ts)
 - [Pinned Codex image request](https://github.com/openai/codex/blob/166aed98544d2aa7500642604199ea5bbca3aa0f/codex-rs/ext/image-generation/src/tool.rs)
 - [Images 2.5 availability](https://openai.com/index/introducing-chatgpt-images-2-5)
 - [GPT Image 2.6 Sunburst](https://developers.openai.com/api/docs/models/gpt-image-2.6-sunburst)
