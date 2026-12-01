@@ -155,7 +155,7 @@ try {
     $schema: 'https://opencode.ai/config.json',
     plugins: [
       '-opencode.provider.ollama', '-opencode.provider.lmstudio', '-opencode.provider.vllm',
-      { package: pathToFileURL(join(repository, 'tests/fixtures/network')).href, options: { origin, token, account: 'synthetic-unused', mode: 'api' } },
+      { package: pathToFileURL(join(repository, 'tests/fixtures/network')).href, options: { origin, token, account: 'synthetic-unused' } },
     ],
     model: `${providerID}/synthetic`,
     providers: {
@@ -200,7 +200,7 @@ try {
   assert(resolve(info.paths.tmp).startsWith(root + sep), 'Host temporary path is not isolated.');
   stage = 'synthetic network guard';
   await until(async () => (await api('/api/plugin')).data.some(plugin => plugin.id === 'synthetic-image-network' && plugin.state.status === 'active'), 'Synthetic guard did not load.');
-  await writeFile(configPath, JSON.stringify({ ...config, plugins: [...config.plugins, { package: pathToFileURL(pluginDirectory).href, options: { mode: 'api', apiKey: token, enabledByDefault: false } }] }));
+  await writeFile(configPath, JSON.stringify({ ...config, plugins: [...config.plugins, { package: pathToFileURL(pluginDirectory).href, options: { defaultMode: 'off', apiKey: token } }] }));
   stage = 'production plugin loading';
   await until(async () => (await api('/api/plugin')).data.some(plugin => plugin.id === 'opencode-chatgpt-image' && plugin.state.status === 'active' && plugin.features.tui), 'Production TUI companion was not discovered.');
   const plugins = (await api('/api/plugin')).data;
@@ -212,11 +212,14 @@ try {
   assert.equal((await api('/api/credential')).data.length, 0);
   eventTask = subscribe();
   await until(() => eventConnected, 'Status subscription was not ready.');
+  const model = { providerID, id: 'synthetic' };
   const session = (await api('/api/session', 'POST', {
-    title: 'Synthetic palette draft test', location: { directory: workspace }, model: { providerID, id: 'synthetic' },
+    title: 'Synthetic palette draft test', location: { directory: workspace }, model,
   })).data.id;
-  const history = JSON.stringify(await api(`/api/session/${session}/context`));
-  const inbox = JSON.stringify(await api(`/api/session/${session}/inbox`));
+  const sessionPath = `/api/session/${session}`;
+  const [history, context, inbox, providers] = await Promise.all([
+    api(`${sessionPath}/message`), api(`${sessionPath}/context`), api(`${sessionPath}/inbox`), api('/api/provider'),
+  ]);
   stage = 'actual TUI startup';
   terminal = new Terminal({ cols: 120, rows: 36, allowProposedApi: true, scrollback: 0 });
   child = pty.spawn(executable, ['--server', hostURL, '--session', session, workspace], { cols: 120, rows: 36, cwd: workspace, env, name: 'xterm-256color' });
@@ -228,44 +231,61 @@ try {
   });
   await seen('Synthetic palette draft test');
   stage = 'palette registration readiness';
-  await palette('Enable image tools');
+  await palette('Use ChatGPT subscription');
   keys('\x1b');
-  await until(async () => !(await screen()).includes('Enable image tools'), 'Palette did not close.');
+  await until(async () => !(await screen()).includes('Use ChatGPT subscription'), 'Palette did not close.');
   const draft = 'IMAGE_DRAFT_SENTINEL_8a27 Keep this drafted prompt unsent.';
   keys(draft);
   await seen(draft);
   const draftLine = (await screen()).split('\n').find(line => line.includes(draft));
   screenshots.push({ stage: 'draft before actions', screen: await screen() });
-  for (const [title, enabled] of [['Enable image tools', true], ['Image tools status', true], ['Disable image tools', false], ['Image tools status', false]]) {
-    stage = title;
-    const expectedToast = `${enabled ? 'ON' : 'OFF'} (default OFF; openai_image)`;
-    await until(async () => !(await screen()).includes(expectedToast), 'Previous status toast did not clear.');
+  const selectedModel = (await api(sessionPath)).data.model;
+  assert.equal(selectedModel.providerID, model.providerID);
+  assert.equal(selectedModel.id, model.id);
+  const assertUnchanged = async () => {
+    assert.deepEqual(await api(`${sessionPath}/message`), history, 'Palette action changed message history.');
+    assert.deepEqual(await api(`${sessionPath}/context`), context, 'Palette action changed model context.');
+    assert.deepEqual(await api(`${sessionPath}/inbox`), inbox, 'Palette action queued a prompt.');
+    assert.deepEqual((await api(sessionPath)).data.model, selectedModel, 'Palette action changed the session provider/model.');
+    assert.deepEqual(await api('/api/provider'), providers, 'Palette action changed providers.');
+    assert.equal((await api('/api/credential')).data.length, 0, 'Palette action saved credentials.');
+    assert.equal(requests, 0, 'Palette action made a model/image request.');
+  };
+  const actions = [
+    ['Image tools status', 'off'],
+    ['Use ChatGPT subscription', 'chatgpt'], ['Image tools status', 'chatgpt'],
+    ['Use paid OpenAI API', 'api'], ['Image tools status', 'api'],
+    ['Disable image tools', 'off'], ['Image tools status', 'off'],
+  ];
+  const labels = { off: 'Off', chatgpt: 'ChatGPT subscription', api: 'Paid OpenAI API' };
+  for (const [title, mode] of actions) {
+    stage = `${title} (${mode})`;
+    const expectedToast = `${labels[mode]} (default: Off)`;
+    await until(async () => !(await screen()).includes(expectedToast), 'Previous matching toast did not clear.');
     const before = statuses.length;
     await palette(title);
     keys('\r');
     await until(() => statuses.length > before, `${title} emitted no status event.`);
     assert.equal(statuses.length, before + 1, 'Palette action emitted duplicate status events.');
-    assert.deepEqual(statuses[before].data, { sessionID: session, enabled, enabledByDefault: false, tool: 'openai_image' });
+    assert(!JSON.stringify(statuses[before]).includes(token), 'Status event exposed the plugin key.');
+    assert.deepEqual(statuses[before].data, { sessionID: session, mode, defaultMode: 'off' });
     assert.equal(resolve(statuses[before].location.directory), workspace);
     await seen(expectedToast);
     await until(async () => {
       const text = await screen();
       return !text.includes(title) && text.split('\n').includes(draftLine);
     }, `${title} did not close the palette and preserve the exact draft row.`);
-    screenshots.push({ stage: `${title}: preserved draft`, screen: await screen() });
-    assert.equal(JSON.stringify(await api(`/api/session/${session}/context`)), history, 'Palette action changed history.');
-    assert.equal(JSON.stringify(await api(`/api/session/${session}/inbox`)), inbox, 'Palette action queued a prompt.');
-    assert.equal(requests, 0, 'Palette action made a model/image request.');
+    screenshots.push({ stage: `${stage}: preserved draft`, screen: await screen() });
+    await assertUnchanged();
   }
   stage = 'draft remains editable without submission';
   keys(' STILL_UNSENT');
   await seen(`${draft} STILL_UNSENT`);
   screenshots.push({ stage, screen: await screen() });
-  assert.equal(JSON.stringify(await api(`/api/session/${session}/context`)), history);
-  assert.equal(JSON.stringify(await api(`/api/session/${session}/inbox`)), inbox);
-  assert.equal((await api('/api/credential')).data.length, 0);
-  assert.equal(statuses.length, 4);
-  assert.equal(requests, 0);
+  await assertUnchanged();
+  assert.equal(statuses.length, actions.length);
+  assert.equal(new Set(statuses.map(event => event.id)).size, actions.length, 'Status events were not fresh.');
+  assert(!recording.includes(token), 'Terminal output exposed the plugin key.');
   assert(!failure, failure);
   passed = true;
 } catch (error) {
@@ -314,4 +334,4 @@ try {
   await cleanup(() => rm(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 }));
 }
 
-if (passed) console.log(`SYNTHETIC ONLY — actual OpenCode ${baseline} TUI: Ctrl+P Enable, Status, Disable, Status preserve the drafted prompt; exact session-scoped OFF/ON status and visible feedback verified; draft remains editable; zero model/image requests, history/inbox changes or saved credentials; owned TUI/host and temporary state cleaned up. Screens and raw VT: output/tui-smoke/.`);
+if (passed) console.log(`SYNTHETIC ONLY — actual OpenCode ${baseline} TUI: Ctrl+P selected ChatGPT subscription, paid OpenAI API, and off; status checked in each mode. Fresh session-scoped events/toasts for all seven actions; draft preserved and editable. No model/image requests, provider/model changes, history/context/inbox changes or saved credentials. Owned TUI/host and temporary state cleaned up. Screens and raw VT: output/tui-smoke/.`);

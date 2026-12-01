@@ -1,11 +1,18 @@
 import { Rpc } from "@opencode/plugin/rpc"
 import type { Plugin } from "@opencode/plugin/tui"
+import { imageModes, isImageMode, type ImageMode } from "./config.ts"
 
 export type ToggleStatus = {
   sessionID: string
-  enabled: boolean
-  enabledByDefault: boolean
-  tool: string
+  mode: ImageMode
+  defaultMode: ImageMode
+}
+
+const modeSchema = { type: "string", enum: imageModes } as const
+const labels: Record<ImageMode, string> = {
+  off: "Off",
+  chatgpt: "ChatGPT subscription",
+  api: "Paid OpenAI API",
 }
 
 export const ImageToggleRpc = Rpc.define({
@@ -17,37 +24,41 @@ export const ImageToggleRpc = Rpc.define({
         type: "object",
         properties: {
           sessionID: { type: "string" },
-          enabled: { type: "boolean" },
-          enabledByDefault: { type: "boolean" },
-          tool: { type: "string" },
+          mode: modeSchema,
+          defaultMode: modeSchema,
         },
-        required: ["sessionID", "enabled", "enabledByDefault", "tool"],
+        required: ["sessionID", "mode", "defaultMode"],
         additionalProperties: false,
       },
     },
   },
 })
 
-function isToggleStatus(value: unknown): value is ToggleStatus {
-  return typeof value === "object" && value !== null
-    && "sessionID" in value && typeof value.sessionID === "string"
-    && "enabled" in value && typeof value.enabled === "boolean"
-    && "enabledByDefault" in value && typeof value.enabledByDefault === "boolean"
-    && "tool" in value && typeof value.tool === "string"
+function isToggleStatus(value: Record<string, unknown>): value is ToggleStatus {
+  if (typeof value !== "object" || value === null || Array.isArray(value)) return false
+  const keys = Object.keys(value)
+  const { required, properties } = ImageToggleRpc.events.status.schema
+  return keys.length === required.length && keys.every(key => Object.hasOwn(properties, key))
+    && typeof value.sessionID === "string" && isImageMode(value.mode) && isImageMode(value.defaultMode)
 }
 
 export function subscribeImageToggle(context: Plugin.Context): () => void {
-  return context.client.rpc(ImageToggleRpc).events.on("status", event => {
-    if (!isToggleStatus(event.data)) return
+  let disposed = false
+  const unsubscribe = context.client.rpc(ImageToggleRpc).events.on("status", event => {
+    const status = event.data
+    if (disposed || !isToggleStatus(status)) return
     const route = context.ui.router.current()
-    if (route.type !== "session" || route.sessionID !== event.data.sessionID) return
+    if (route.type !== "session" || route.sessionID !== status.sessionID) return
     const session = context.data.session.get(route.sessionID)
     if (session?.location.directory !== event.location.directory) return
-    const status = event.data
     context.ui.toast.show({
       title: "Images",
-      message: `${status.enabled ? "ON" : "OFF"} (default ${status.enabledByDefault ? "ON" : "OFF"}; ${status.tool})`,
+      message: `${labels[status.mode]} (default: ${labels[status.defaultMode]})`,
       variant: "info",
     })
   })
+  return () => {
+    disposed = true
+    unsubscribe()
+  }
 }

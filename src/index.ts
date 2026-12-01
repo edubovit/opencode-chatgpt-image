@@ -2,7 +2,7 @@ import { Plugin } from "@opencode/plugin"
 import { createImageTool, waitFor } from "./tool.ts"
 import { createApiImageTool } from "./api-tool.ts"
 import { parseConfig, type PluginConfig } from "./config.ts"
-import { withSessionToggle } from "./session-toggle.ts"
+import { withSessionModes } from "./session-mode.ts"
 import { attachmentManifest } from "./attachments.ts"
 
 export default Plugin.define({
@@ -16,15 +16,17 @@ export default Plugin.define({
     try {
       config = parseConfig(ctx.options)
     } catch {
-      console.warn("[opencode-chatgpt-image] Invalid configuration; image tools disabled. Check mode, apiKey and defaults.")
+      console.warn("[opencode-chatgpt-image] Invalid configuration; image tools disabled. Check defaultMode, apiKey and defaults. Remove the old mode and enabledByDefault options.")
       return
     }
     const lifetime = new AbortController()
-    const imageTool = config.mode === "api" ? createApiImageTool(ctx, lifetime.signal, config) : createImageTool(ctx, lifetime.signal, undefined, undefined, config.allowExternalReferences)
-    const tool = await withSessionToggle(ctx, imageTool, lifetime.signal, config.enabledByDefault)
+    const { apiKey, defaults, allowExternalReferences, defaultMode } = config
+    const chatgpt = createImageTool(ctx, lifetime.signal, undefined, undefined, allowExternalReferences)
+    const api = apiKey ? createApiImageTool(ctx, lifetime.signal, { apiKey, defaults, allowExternalReferences }) : undefined
+    const tools = await withSessionModes(ctx, { chatgpt, api }, defaultMode, lifetime.signal)
     for (const hook of ["context", "generate"] as const) {
       await ctx.session.hook(hook, async event => {
-        const definition = event.tools[tool.name]
+        const definition = event.tools[chatgpt.name] ?? (api && event.tools[api.name])
         if (!definition || lifetime.signal.aborted) return
         try {
           const signal = AbortSignal.any([lifetime.signal, AbortSignal.timeout(5000)])
@@ -36,7 +38,7 @@ export default Plugin.define({
       })
     }
     await ctx.tool.transform(editor => {
-      editor.add(tool)
+      for (const tool of tools) editor.add(tool)
     })
     return () => lifetime.abort()
   },

@@ -1,8 +1,17 @@
 export type OutputFormat = "png" | "jpeg" | "webp" | "svg" | "gif"
 export type ApiDefaults = Record<string, string | number>
-export type PluginConfig =
-  | { mode: "chatgpt"; apiKey?: string; defaults: ApiDefaults; allowExternalReferences?: boolean; enabledByDefault?: boolean }
-  | { mode: "api"; apiKey: string; defaults: ApiDefaults; allowExternalReferences?: boolean; enabledByDefault?: boolean }
+export const imageModes = ["off", "chatgpt", "api"] as const
+export type ImageMode = (typeof imageModes)[number]
+export type PluginConfig = {
+  defaultMode: ImageMode
+  apiKey?: string
+  defaults: ApiDefaults
+  allowExternalReferences: boolean
+}
+
+export function isImageMode(value: unknown): value is ImageMode {
+  return imageModes.some(mode => mode === value)
+}
 
 const models = [
   "gpt-image-2.6-sunburst", "gpt-image-2.6-flare",
@@ -155,23 +164,20 @@ function resolveParameters(defaults: Record<string, unknown>, overrides: Record<
 
 export function parseConfig(value: unknown): PluginConfig {
   const options = object(value === undefined ? {} : value, "Plugin options must be an object.")
-  if (Object.keys(options).some(key => !["mode", "apiKey", "defaults", "allowExternalReferences", "enabledByDefault"].includes(key))) throw new Error("Unknown plugin option.")
+  if (Object.keys(options).some(key => !["defaultMode", "apiKey", "defaults", "allowExternalReferences"].includes(key))) throw new Error("Unknown plugin option.")
   if (options.allowExternalReferences !== undefined && typeof options.allowExternalReferences !== "boolean") throw new Error("allowExternalReferences must be a boolean.")
-  if (options.enabledByDefault !== undefined && typeof options.enabledByDefault !== "boolean") throw new Error("enabledByDefault must be a boolean.")
-  const mode = options.mode === undefined ? "chatgpt" : options.mode
-  if (mode !== "chatgpt" && mode !== "api") throw new Error("Plugin mode must be chatgpt or api.")
-  let apiKey: string | undefined
-  if (mode === "api") {
-    if (typeof options.apiKey !== "string" || !options.apiKey.trim() || /[\r\n]/.test(options.apiKey) || /\{env:[^}]*\}/i.test(options.apiKey)) {
-      throw new Error("API mode requires a nonempty apiKey without line breaks. Host environment placeholders must be resolved before plugin setup.")
-    }
-    apiKey = options.apiKey.trim()
+  const defaultMode = Object.hasOwn(options, "defaultMode") ? options.defaultMode : "chatgpt"
+  if (!isImageMode(defaultMode)) throw new Error("defaultMode must be off, chatgpt or api.")
+  const apiKey = typeof options.apiKey === "string" && !/[\r\n]|\{env:[^}]*\}/i.test(options.apiKey)
+    ? options.apiKey.trim()
+    : undefined
+  if (defaultMode === "api" && !apiKey) {
+    throw new Error("API mode requires a nonempty apiKey without line breaks. Host environment placeholders must be resolved before plugin setup.")
   }
   const defaults = { ...baseline, ...knownParameters(options.defaults === undefined ? {} : options.defaults) }
   validateValues(defaults)
   resolveParameters(defaults, {})
-  const references = { allowExternalReferences: options.allowExternalReferences ?? true, enabledByDefault: options.enabledByDefault ?? true }
-  return mode === "api" ? { mode, apiKey: apiKey!, defaults, ...references } : { mode, defaults, ...references }
+  return { defaultMode, ...(apiKey ? { apiKey } : {}), defaults, allowExternalReferences: options.allowExternalReferences ?? true }
 }
 
 export function resolveApiParameters(defaults: ApiDefaults, overrides: Record<string, unknown>, editing: boolean): {

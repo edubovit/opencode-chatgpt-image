@@ -1,6 +1,6 @@
 import assert from "node:assert/strict"
 import { test } from "node:test"
-import { apiParameterProperties, parseConfig, resolveApiParameters } from "../src/config.ts"
+import { apiParameterProperties, imageModes, isImageMode, parseConfig, resolveApiParameters } from "../src/config.ts"
 
 const base = {
   model: "gpt-image-2.6-sunburst", quality: "max", size: "3840x2160",
@@ -8,33 +8,52 @@ const base = {
 }
 const oldModel = { model: "gpt-image-1.5", quality: "high", size: "1024x1024" }
 const resolve = (overrides: Record<string, unknown> = {}, editing = false) => resolveApiParameters({}, overrides, editing)
+const unusableKeys = [undefined, null, true, 12, {}, "", " \t ", "\rprivate-credential", "private-credential\n", "{env:OPENAI_API_KEY}", "private-credential{ENV:KEY}"]
 
 test("defaults select ChatGPT without a key and define overridable API defaults", () => {
-  assert.deepEqual(parseConfig(undefined), { mode: "chatgpt", defaults: { ...base, orientation: "auto" }, allowExternalReferences: true, enabledByDefault: true })
+  assert.deepEqual(parseConfig(undefined), { defaultMode: "chatgpt", defaults: { ...base, orientation: "auto" }, allowExternalReferences: true })
   assert.deepEqual(parseConfig({}), parseConfig(undefined))
   assert.deepEqual(resolve(), { parameters: base, format: "png", n: 1 })
 })
 
-test("API config accepts a resolved key and preserves optional zero values", () => {
-  const config = parseConfig({ mode: "api", apiKey: " sk-test ", defaults: { output_format: "jpeg", output_compression: 0, n: 3 } })
-  assert.equal(config.mode, "api")
-  assert.equal(config.apiKey, "sk-test")
-  assert.equal(config.defaults.output_compression, 0)
-  const resolved = resolveApiParameters(config.defaults, { output_format: "webp", n: 10 }, false)
-  assert.equal(resolved.format, "webp")
-  assert.equal(resolved.n, 10)
-  assert.equal(resolved.parameters.output_compression, 0)
+test("the guard and parser accept only exact image modes", () => {
+  assert.deepEqual(imageModes, ["off", "chatgpt", "api"])
+  for (const defaultMode of imageModes) {
+    assert.ok(isImageMode(defaultMode))
+    assert.equal(parseConfig({ defaultMode, apiKey: "fixture" }).defaultMode, defaultMode)
+  }
+  for (const defaultMode of [undefined, null, false, 0, [], {}, "", "on", "API", " off ", "private-credential"]) {
+    assert.equal(isImageMode(defaultMode), false)
+    assert.throws(() => parseConfig({ defaultMode, apiKey: "private-credential" }), {
+      message: "defaultMode must be off, chatgpt or api.",
+    })
+  }
 })
 
-test("external references default to enabled and accept an explicit boolean in either mode", () => {
-  for (const mode of ["chatgpt", "api"]) {
+test("all defaults retain a usable key and API parameters for later API selection without inferring the mode", () => {
+  const options = { apiKey: " sk-test ", defaults: { output_format: "jpeg", output_compression: 0, n: 3 } }
+  assert.deepEqual(parseConfig(options), parseConfig({ ...options, defaultMode: "chatgpt" }))
+  for (const defaultMode of imageModes) {
+    const config = parseConfig({ ...options, defaultMode })
+    assert.equal(config.defaultMode, defaultMode)
+    assert.equal(config.apiKey, "sk-test")
+    assert.equal(config.defaults.n, 3)
+    const resolved = resolveApiParameters(config.defaults, { output_format: "webp", n: 10 }, false)
+    assert.equal(resolved.format, "webp")
+    assert.equal(resolved.n, 10)
+    assert.equal(resolved.parameters.output_compression, 0)
+  }
+})
+
+test("external references default to enabled and accept an explicit boolean for every default mode", () => {
+  for (const defaultMode of imageModes) {
     for (const allowExternalReferences of [undefined, false, true]) {
-      const config = parseConfig({ mode, apiKey: "synthetic-key", allowExternalReferences })
+      const config = parseConfig({ defaultMode, apiKey: "synthetic-key", allowExternalReferences })
       assert.equal(config.allowExternalReferences, allowExternalReferences ?? true)
       assert.equal(Object.hasOwn(config.defaults, "allowExternalReferences"), false)
     }
     for (const allowExternalReferences of [null, 0, 1, "true", "false", {}, []]) {
-      assert.throws(() => parseConfig({ mode, apiKey: "synthetic-key", allowExternalReferences }), /allowExternalReferences must be a boolean/)
+      assert.throws(() => parseConfig({ defaultMode, apiKey: "synthetic-key", allowExternalReferences }), /allowExternalReferences must be a boolean/)
     }
   }
 })
@@ -47,18 +66,17 @@ test("presets and configured output paths are not supported", () => {
   }
 })
 
-test("image tool exposure defaults to enabled and accepts only a boolean override in both modes", () => {
-  for (const mode of ["chatgpt", "api"]) {
-    for (const enabledByDefault of [undefined, true, false]) {
-      const config = parseConfig({ mode, apiKey: "synthetic-key", enabledByDefault })
-      assert.equal(config.enabledByDefault, enabledByDefault ?? true)
-      assert.equal(Object.hasOwn(config.defaults, "enabledByDefault"), false)
-    }
-    for (const enabledByDefault of [null, "false", 0, {}, []]) {
-      assert.throws(() => parseConfig({ mode, apiKey: "synthetic-key", enabledByDefault }), /enabledByDefault must be a boolean/)
+test("removed mode and enabledByDefault options fail alone and alongside current options", () => {
+  for (const legacy of [
+    { mode: "chatgpt" }, { mode: "api" }, { mode: undefined },
+    { enabledByDefault: true }, { enabledByDefault: false }, { enabledByDefault: undefined },
+    { mode: "api", enabledByDefault: false },
+  ]) {
+    assert.throws(() => parseConfig(legacy), { message: "Unknown plugin option." })
+    for (const defaultMode of imageModes) {
+      assert.throws(() => parseConfig({ defaultMode, apiKey: "private-credential", ...legacy }), { message: "Unknown plugin option." })
     }
   }
-  assert.throws(() => resolve({ enabledByDefault: false }), /Unknown image parameter/)
 })
 
 test("caller overrides every default without changing config or inputs", () => {
@@ -71,17 +89,19 @@ test("caller overrides every default without changing config or inputs", () => {
   assert.equal(overrides.orientation, "horizontal")
 })
 
-test("ChatGPT mode ignores optional API keys, including unresolved and malformed ones", () => {
-  for (const apiKey of [undefined, null, 42, "", "private\r\ncredential", "{env:UNRESOLVED}"]) {
-    const config = parseConfig({ mode: "chatgpt", apiKey })
-    assert.equal(config.mode, "chatgpt")
-    assert.equal(Object.hasOwn(config, "apiKey"), false)
+test("an unusable optional key leaves API unavailable without changing the selected default", () => {
+  for (const defaultMode of ["off", "chatgpt"]) {
+    const withoutKey = parseConfig({ defaultMode })
+    assert.equal(withoutKey.defaultMode, defaultMode)
+    assert.equal(Object.hasOwn(withoutKey, "apiKey"), false)
+    for (const apiKey of unusableKeys) assert.deepEqual(parseConfig({ defaultMode, apiKey }), withoutKey)
   }
 })
 
-test("API mode fails closed with static errors and never reads environment variables", () => {
-  for (const apiKey of [undefined, null, true, 12, "", " \t ", "private-credential\r", "private-credential\n", "{env:OPENAI_API_KEY}", "private-credential{env:KEY}"]) {
-    assert.throws(() => parseConfig({ mode: "api", apiKey }), error => {
+test("the API default fails closed without a usable key and errors never include credentials", () => {
+  assert.throws(() => parseConfig({ defaultMode: "api" }), /API mode requires/)
+  for (const apiKey of unusableKeys) {
+    assert.throws(() => parseConfig({ defaultMode: "api", apiKey }), error => {
       assert.ok(error instanceof Error)
       assert.match(error.message, /API mode requires/)
       assert.doesNotMatch(error.message, /private-credential|OPENAI_API_KEY|\{env:/)
@@ -90,8 +110,17 @@ test("API mode fails closed with static errors and never reads environment varia
   }
 })
 
-test("rejects invalid config shapes, modes and unknown options", () => {
-  for (const value of [null, false, "api", [], new Date(), { mode: null }, { mode: "API" }, { mode: "private-credential" }, { baseURL: "https://example.test" }, { defaults: null }, { defaults: [] }, { defaults: "high" }]) {
+test("API defaults are validated even when the default is off or ChatGPT and API is unavailable", () => {
+  for (const defaultMode of ["off", "chatgpt"]) {
+    for (const apiKey of [undefined, "{env:UNRESOLVED}", "synthetic-key"]) {
+      assert.throws(() => parseConfig({ defaultMode, apiKey, defaults: { n: 0 } }), /n must be an integer/)
+      assert.throws(() => parseConfig({ defaultMode, apiKey, defaults: { output_compression: 0 } }), /requires jpeg or webp/)
+    }
+  }
+})
+
+test("rejects invalid config shapes and unknown options", () => {
+  for (const value of [null, false, "api", [], new Date(), { "private-credential": true }, { baseURL: "https://example.test" }, { defaults: null }, { defaults: [] }, { defaults: "high" }]) {
     assert.throws(() => parseConfig(value), error => error instanceof Error && !error.message.includes("private-credential"))
   }
 })
@@ -172,7 +201,7 @@ test("formats and compression enforce compatibility and preserve zero", () => {
 })
 
 test("unknown and transport-level fields are rejected in both defaults and caller overrides", () => {
-  for (const name of ["key", "apiKey", "mode", "allowExternalReferences", "baseURL", "stream", "partial_images", "response_format", "prompt", "__proto__", "constructor", "toString"]) {
+  for (const name of ["key", "apiKey", "defaultMode", "mode", "enabledByDefault", "allowExternalReferences", "baseURL", "stream", "partial_images", "response_format", "prompt", "__proto__", "constructor", "toString"]) {
     assert.throws(() => resolve({ [name]: "private-credential" }), /Unknown image parameter/)
     assert.throws(() => parseConfig({ defaults: { [name]: "private-credential" } }), /Unknown image parameter/)
     assert.throws(() => resolveApiParameters({ [name]: "private-credential" }, {}, false), /Unknown image parameter/)

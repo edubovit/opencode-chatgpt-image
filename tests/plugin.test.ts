@@ -36,7 +36,6 @@ function fixture(options: Context["options"]) {
   reload()
   const used = {
     options,
-    integration: { connection: { active: unused, resolve: unused } },
     command: {
       async transform(callback: Parameters<Context["command"]["transform"]>[0]) {
         callback({ add(command) { commands.set(command.name, command) } })
@@ -69,7 +68,6 @@ function fixture(options: Context["options"]) {
     get(target, property) {
       if (property === "options") operations.push("options")
       if (property === "options" || property === "tool" || property === "session" || property === "command" || property === "rpc") return target[property]
-      if (property === "integration" && options.mode !== "api") return target.integration
       return unused()
     },
   }) as unknown as Context
@@ -82,42 +80,46 @@ function fixture(options: Context["options"]) {
   }
 }
 
-test("request-local attachment lists respect toggles, session scope and sanitized discovery failures", async () => {
-  const f = fixture({ enabledByDefault: false })
+test("only the active route receives a session attachment manifest, without restoring a removed schema", async () => {
+  const f = fixture({ defaultMode: "off", apiKey: key })
   const cleanup = await plugin.setup(f.ctx)
   f.loadContext(async ({ sessionID }) => {
     if (sessionID === "ses_error") throw new Error("secret-host-failure")
     return [{ id: `msg_${sessionID}`, type: "user", time: { created: 0 }, text: "private text", files: [{ mime: "image/png", data: "private bytes", source: { type: "inline" }, name: "private name" }] }]
   })
-  const request = async (sessionID: string, hook: string, include = true) => {
-    const tool = f.catalog.get("chatgpt_image")!
+  const request = async (sessionID: string, hook: string, available = f.tools.map(tool => tool.name)) => {
     const event: SessionContext = {
       sessionID: sessionID as SessionContext["sessionID"], agent: "build" as SessionContext["agent"],
       model: { providerID: "fake", id: "fake" } as SessionContext["model"], system: [], messages: [], options: {},
-      tools: include ? { chatgpt_image: { description: tool.description, input: { type: "object" } } } : {},
+      tools: Object.fromEntries(available.map(name => [name, { description: f.catalog.get(name)!.description, input: { type: "object" } }])),
     }
     for (const handler of f.handlers.get(hook) ?? []) await handler(event)
     assert.deepEqual(event.messages, [])
     assert.deepEqual(event.system, [])
-    return event.tools.chatgpt_image?.description ?? ""
+    const visible = Object.keys(event.tools)
+    assert.ok(visible.length <= 1, "Never expose both billing routes")
+    return visible.length ? event.tools[visible[0]!]!.description : ""
   }
-  const enable = (sessionID: string) => f.commands.get("images")!.execute({ sessionID: sessionID as ToolContext["sessionID"], prompt: { text: "on" }, delivery: "queue" })
+  const select = (sessionID: string, text: string) => f.commands.get("images")!.execute({ sessionID: sessionID as ToolContext["sessionID"], prompt: { text }, delivery: "queue" })
   assert.equal(await request("ses_a", "context"), "")
   assert.equal(f.contextReads, 0)
-  await enable("ses_a")
-  for (const hook of ["context", "generate"]) {
-    const description = await request("ses_a", hook)
-    assert.match(description, /attachment:msg_ses_a:1/)
-    for (const secret of ["private text", "private bytes", "private name"]) assert.equal(description.includes(secret), false)
-    assert.equal(await request("ses_b", hook), "")
+  for (const [mode, toolName] of [["api", "openai_image"], ["chatgpt", "chatgpt_image"]] as const) {
+    await select("ses_a", mode)
+    for (const hook of ["context", "generate"]) {
+      const description = await request("ses_a", hook)
+      assert.ok(description.startsWith(f.catalog.get(toolName)!.description))
+      assert.match(description, /attachment:msg_ses_a:1/)
+      for (const secret of [key, "private text", "private bytes", "private name"]) assert.equal(description.includes(secret), false)
+      assert.equal(await request("ses_b", hook), "")
+    }
   }
   const reads = f.contextReads
   assert.equal(await request("ses_a", "compaction"), f.catalog.get("chatgpt_image")!.description)
   assert.equal(await request("ses_b", "compaction"), "")
-  assert.equal(await request("ses_a", "context", false), "")
-  assert.equal(await request("ses_a", "generate", false), "")
+  assert.equal(await request("ses_a", "context", ["openai_image"]), "")
+  assert.equal(await request("ses_a", "generate", []), "")
   assert.equal(f.contextReads, reads)
-  await enable("ses_error")
+  await select("ses_error", "api")
   const failure = await request("ses_error", "context")
   assert.match(failure, /list unavailable/)
   assert.equal(failure.includes("secret-host-failure"), false)
@@ -136,8 +138,8 @@ test("request-local attachment lists respect toggles, session scope and sanitize
   assert.equal(await request("ses_a", "context"), "")
 })
 
-for (const options of [{}, { apiKey: key }, { mode: "chatgpt", apiKey: key }, { allowExternalReferences: true }, { allowExternalReferences: false }, { enabledByDefault: true }, { enabledByDefault: false }]) {
-  test(`default/chatgpt registers only chatgpt_image (${JSON.stringify(Object.keys(options))})`, async () => {
+for (const options of [{}, { defaultMode: "off" }, { defaultMode: "chatgpt" }, { allowExternalReferences: true }, { allowExternalReferences: false }]) {
+  test(`without a key only the subscription executor is registered (${JSON.stringify(options)})`, async () => {
     const f = fixture(options)
     const cleanup = await plugin.setup(f.ctx)
     assert.equal(f.registrations, 2)
@@ -152,33 +154,33 @@ for (const options of [{}, { apiKey: key }, { mode: "chatgpt", apiKey: key }, { 
     assert.equal(schema.properties.reference_images?.maxItems, 5)
     assert.equal(Object.hasOwn(schema.properties, "model"), false)
     assert.equal(Object.hasOwn(schema.properties, "allowExternalReferences"), false)
-    assert.equal(Object.hasOwn(schema.properties, "enabledByDefault"), false)
+    assert.equal(Object.hasOwn(schema.properties, "defaultMode"), false)
     assert.deepEqual(schema.required, ["prompt", "output_path"])
     await cleanup?.()
   })
 }
 
-test("API mode registers only openai_image and session controls without accessing OAuth", async () => {
-  const f = fixture({ mode: "api", apiKey: key, allowExternalReferences: true, enabledByDefault: false })
+test("a configured key registers both directly gated tools without accessing OAuth or exposing the key", async () => {
+  const f = fixture({ apiKey: key, allowExternalReferences: true })
   const cleanup = await plugin.setup(f.ctx)
   assert.equal(f.registrations, 2)
   assert.deepEqual(f.operations.slice(0, 3), initOrder)
   assert.equal(f.catalog.has(native), false)
   assert.equal(f.catalog.has("unrelated_tool"), true)
-  assert.deepEqual(f.tools.map(tool => tool.name), ["openai_image"])
+  assert.deepEqual(f.tools.map(tool => tool.name), ["chatgpt_image", "openai_image"])
   assert.deepEqual([...f.commands.keys()], ["images"])
   assert.deepEqual([...f.hooks].sort(), ["compaction", "context", "generate"])
   assert.equal(JSON.stringify(f.tools).includes(key), false)
-  const schema = f.tools[0]!.input as { properties: Record<string, unknown>; additionalProperties: boolean; required: string[] }
+  const schema = f.catalog.get("openai_image")!.input as { properties: Record<string, unknown>; additionalProperties: boolean; required: string[] }
   assert.equal(schema.additionalProperties, false)
   assert.deepEqual(schema.required, ["prompt", "output_path"])
-  for (const field of ["mode", "apiKey", "endpoint", "baseURL", "stream", "allowExternalReferences", "enabledByDefault", "preset"]) assert.equal(Object.hasOwn(schema.properties, field), false)
+  for (const field of ["mode", "defaultMode", "apiKey", "endpoint", "baseURL", "stream", "allowExternalReferences", "enabledByDefault", "preset"]) assert.equal(Object.hasOwn(schema.properties, field), false)
   await cleanup?.()
 })
 
-for (const mode of ["api", "chatgpt"]) {
-  test(`${mode} plugin cleanup cancels old tool instances before any host call`, async () => {
-    const f = fixture({ mode, apiKey: key })
+for (const toolName of ["openai_image", "chatgpt_image"]) {
+  test(`plugin cleanup revokes ${toolName} before any host call`, async () => {
+    const f = fixture({ defaultMode: "api", apiKey: key })
     const cleanup = await plugin.setup(f.ctx)
     assert.equal(typeof cleanup, "function")
     await cleanup?.()
@@ -188,21 +190,21 @@ for (const mode of ["api", "chatgpt"]) {
       signal: new AbortController().signal, async progress() { throw new Error("Unexpected progress after unload") },
       tool: { call() { throw new Error("Unexpected nested tool call") } },
     }
-    await assert.rejects(f.tools[0]!.execute({ prompt: "Test", output_path: "new.png" }, call), /cancelled/)
+    await assert.rejects(f.catalog.get(toolName)!.execute({ prompt: "Test", output_path: "new.png" }, call), /cancelled/)
   })
 }
 
 for (const options of [
-  { mode: "api" }, { mode: "api", apiKey: " " }, { mode: "unknown", apiKey: key },
-  { mode: "api", apiKey: key, defaults: { n: 0 } },
-  { mode: "api", apiKey: key, defaults: { quality: "invalid" } },
-  { mode: "api", apiKey: key, defaults: { output_format: "bmp" } },
-  { mode: "api", apiKey: key, defaults: { stream: true } },
-  { mode: "api", apiKey: key, endpoint: "https://example.invalid" },
-  { mode: "api", apiKey: key, allowExternalReferences: "true" },
-  { mode: "api", apiKey: key, enabledByDefault: "false" },
-  { mode: "chatgpt", enabledByDefault: null },
-  { mode: "chatgpt", allowExternalReferences: null },
+  { defaultMode: "api" }, { defaultMode: "api", apiKey: " " }, { defaultMode: "unknown", apiKey: key },
+  { defaultMode: "api", apiKey: key, defaults: { n: 0 } },
+  { defaultMode: "api", apiKey: key, defaults: { quality: "invalid" } },
+  { defaultMode: "api", apiKey: key, defaults: { output_format: "bmp" } },
+  { defaultMode: "api", apiKey: key, defaults: { stream: true } },
+  { defaultMode: "api", apiKey: key, endpoint: "https://example.invalid" },
+  { defaultMode: "api", apiKey: key, allowExternalReferences: "true" },
+  { mode: "api", apiKey: key }, { enabledByDefault: false },
+  { defaultMode: "off", mode: "chatgpt" }, { defaultMode: "api", apiKey: key, enabledByDefault: true },
+  { defaultMode: "chatgpt", allowExternalReferences: null },
   { presets: { poster: { size: "3840x2160" } } },
 ]) {
   test(`invalid plugin options suppress native tools before validation without stale-tool fallback (${JSON.stringify(options).replaceAll(key, "[fake-key]")})`, async t => {
@@ -217,13 +219,13 @@ for (const options of [
     assert.equal(f.commands.size, 0)
     assert.equal(f.hooks.size, 0)
     assert.equal(warnings.mock.callCount(), 1)
-    assert.deepEqual(warnings.mock.calls[0]?.arguments, ["[opencode-chatgpt-image] Invalid configuration; image tools disabled. Check mode, apiKey and defaults."])
+    assert.match(String(warnings.mock.calls[0]?.arguments[0]), /Invalid configuration; image tools disabled\. Check defaultMode/)
     assert.equal(JSON.stringify(warnings.mock.calls[0]?.arguments).includes(key), false)
   })
 }
 
-for (const options of [{}, { mode: "api", apiKey: key }, { mode: "api" }]) {
-  test(`tool transforms replay suppression and remain owned by the plugin scope (${options.mode ?? "default"}, key=${"apiKey" in options})`, async t => {
+for (const options of [{}, { defaultMode: "api", apiKey: key }, { defaultMode: "api" }]) {
+  test(`tool transforms replay suppression and remain owned by the plugin scope (${options.defaultMode ?? "default"}, key=${"apiKey" in options})`, async t => {
     t.mock.method(console, "warn", () => {})
     const f = fixture(options)
     assert.equal(f.catalog.has(native), true)

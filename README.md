@@ -14,16 +14,22 @@ On Windows PowerShell, use `npm.cmd` if execution policy blocks `npm.ps1`.
 
 The repository deliberately contains no `opencode.json`. Register the checkout **once**, in your global OpenCode configuration or the consuming project's configuration. Preserve other plugin entries and permission rules. Relative paths below assume a sibling checkout and resolve from the configuration file. Valid configuration changes reload automatically.
 
-## Modes
+## Select a mode for this session
 
-| Mode | Exposed tool | Authentication | Billing |
-| --- | --- | --- | --- |
-| `chatgpt` (default) | `chatgpt_image` only | OpenCode's active Codex OAuth login | Codex subscription allowance |
-| `api` | `openai_image` only | Required plugin `apiKey` | Separate OpenAI API charges |
+| Command | Tool available to the agent | Billing |
+| --- | --- | --- |
+| `/images chatgpt` | `chatgpt_image` — uses the active Codex login | ChatGPT subscription allowance |
+| `/images api` | `openai_image` — requires a configured `apiKey` | Paid OpenAI API |
+| `/images off` | Neither image tool | No new image calls |
+| `/images status` or `/images` | Report the current and default modes; no change | None |
 
-The tools are never registered together. An optional API key in `chatgpt` mode is unused. Neither mode falls back to the other, switches accounts, or automatically retries requests.
+`options.defaultMode` sets the starting mode: `"chatgpt"` (the default if omitted), `"api"`, or `"off"`. Each session has its own selection. New and child sessions use the configured default; reloading the plugin resets overrides. Switching modes does not generate an image, change permissions, or erase history. A call already executing finishes on its original billing route unless cancelled. Calls never fall back to the other backend.
 
-While loaded, the plugin removes OpenCode's `generate_image` tool from the registry, including Code Mode, even when the plugin configuration is invalid or the session toggle is off. Unloading or failing to load the plugin can restore the native tool. To keep it disabled independently, add `"-opencode.tool.image-generate"` to your existing `plugins` array. This does not disable providers, authentication, reading images, or previews, and does not cancel jobs already started.
+While drafting a prompt, press **Ctrl+P** and choose **Use ChatGPT subscription**, **Use paid OpenAI API**, **Disable image tools**, or **Image tools status** under **Images**. These actions preserve the draft. The TUI shows a session-local status notification; it does not insert a message or invoke a model.
+
+**Upgrading:** remove both `mode` and `enabledByDefault` from the plugin options. If you previously used `enabledByDefault: false`, set `"defaultMode": "off"`; otherwise use your former mode. Keep `apiKey` if you want `/images api` available. Old options are rejected, not silently mapped to a billing route. Use an explicit mode instead of `/images on`.
+
+While loaded, the plugin suppresses OpenCode's native `generate_image`, including in Code Mode, even with invalid configuration or `/images off`. To keep it disabled if the plugin fails to load or is removed, add `"-opencode.tool.image-generate"` to your existing `plugins` array. This does not disable providers, authentication, image reading, or previews.
 
 ### ChatGPT subscription
 
@@ -31,7 +37,7 @@ While loaded, the plugin removes OpenCode's `generate_image` tool from the regis
 {
   "$schema": "https://opencode.ai/config.json",
   "plugins": [
-    { "package": "../opencode-chatgpt-image", "options": { "mode": "chatgpt" } }
+    "../opencode-chatgpt-image"
   ],
   "permissions": [
     { "action": "chatgpt_image", "resource": "*", "effect": "ask" }
@@ -39,13 +45,11 @@ While loaded, the plugin removes OpenCode's `generate_image` tool from the regis
 }
 ```
 
-The existing plain string plugin entry also works and defaults to `chatgpt`.
-
 Use `/connect` → **OpenAI** → a **Codex** browser or device login. OpenCode owns credential storage and refresh. The newer **Sign in with ChatGPT** plan-sharing connection and API-key connections do not authenticate this private endpoint.
 
 This is an unofficial integration with the private Codex backend. It can change without notice. The backend controls the image model, dimensions and quality; the plugin does not claim Flare/Sunburst selection or exact sizes. Generations consume your Codex allowance.
 
-### OpenAI API
+### Enable the paid API as a session choice
 
 **API usage is billed separately from your ChatGPT subscription. The default 4K/max request favors quality, not cost. OpenAI describes resolutions above 3,686,400 pixels as experimental.**
 
@@ -56,7 +60,7 @@ This is an unofficial integration with the private Codex backend. It can change 
     {
       "package": "../opencode-chatgpt-image",
       "options": {
-        "mode": "api",
+        "defaultMode": "off",
         "apiKey": "{env:OPENAI_API_KEY}",
         "defaults": {
           "model": "gpt-image-2.6-sunburst",
@@ -67,34 +71,19 @@ This is an unofficial integration with the private Codex backend. It can change 
     }
   ],
   "permissions": [
+    { "action": "chatgpt_image", "resource": "*", "effect": "ask" },
     { "action": "openai_image", "resource": "*", "effect": "ask" }
   ]
 }
 ```
 
-Set `OPENAI_API_KEY` in the environment of the OpenCode server. OpenCode expands the placeholder in plugin configuration. A literal key in `options.apiKey` also works, but keep that configuration private and never commit it. No automatic key discovery or OAuth fallback is performed. Invalid configuration (including `api` mode without a usable key) disables both image tools and writes a sanitized warning to the server log. The plugin remains loaded but inert, so OpenCode cannot restore the previous mode after a configuration error.
+This example starts sessions with images off. Use `/images api` to select the paid route, or set `"defaultMode": "api"` to start there. Set `OPENAI_API_KEY` in the server environment so OpenCode can expand the placeholder. The plugin does not discover keys itself. A literal `options.apiKey` works, but do not commit it.
+
+If no usable key is configured, `/images api` fails and leaves the current mode unchanged. Configuring `"defaultMode": "api"` **requires** a usable key at setup: otherwise both tools are disabled until the configuration is corrected. Selecting `chatgpt` does not check or change accounts; the host's Codex login is resolved only when the tool runs.
 
 `options.defaults` accepts the API tool's generation parameters listed below. Caller arguments override these defaults; file paths and prompts are supplied per call. Configured `user` and `safety_identifier` values are sent to the Images API, not advertised to the chat model. In `chatgpt` mode, API defaults do not affect its limited tool.
 
 Callers can pass `null` to clear optional configured `output_compression`, `moderation`, `input_fidelity`, `safety_identifier`, or `user` values. For example, clear `moderation` for editing or clear JPEG compression when changing output to PNG. Null is removed locally, not sent to OpenAI.
-
-## Session toggle
-
-Image tools are enabled by default. To keep the image tool schema out of normal model requests, add `"enabledByDefault": false` to the plugin's existing `options` alongside its mode, key and other settings. This option controls tool visibility, not whether the plugin loads.
-
-Use these commands in a session:
-
-| Command | Effect |
-| --- | --- |
-| `/images on` | Expose the configured image tool for this session. |
-| `/images off` | Hide it and block new image-tool calls. |
-| `/images status` or `/images` | Show the current state and configured default. |
-
-While writing a prompt, press **Ctrl+P** and choose **Enable image tools**, **Disable image tools**, or **Image tools status** under **Images**. These actions work in the displayed session without submitting, clearing or stashing your draft. The slash commands remain available.
-
-Commands do not call a model or generate images. The bundled TUI component shows confirmation for the displayed session. Feedback is a live RPC event: clients without that component, or disconnected clients, do not display the toast. No confirmation text is inserted into model context or session history.
-
-Overrides affect only the current session in the loaded plugin instance. Other sessions and child sessions use the configured default. Overrides are not persisted; plugin reload, unload or server restart resets them to `enabledByDefault`. Turning tools off does not cancel calls already executing or erase previous tool calls/results. Generation still requires its normal permissions.
 
 ## Use
 

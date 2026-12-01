@@ -1,4 +1,5 @@
 import { Plugin } from '@opencode/plugin';
+import { runPromise } from 'effect/Effect';
 import { gifFixture, svgFixture } from '../formats.ts';
 
 const PNG = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+ip1sAAAAASUVORK5CYII=';
@@ -13,10 +14,11 @@ export default Plugin.define({
   id: 'synthetic-image-network',
   async setup(ctx) {
     const origin = String(ctx.options.origin);
-    const token = String(ctx.options.token);
+    const apiKey = String(ctx.options.token);
+    const oauthToken = ctx.options.oauthToken;
     const account = String(ctx.options.account);
-    const mode = ctx.options.mode ?? 'chatgpt';
-    if (new URL(origin).hostname !== '127.0.0.1' || !token.startsWith('synthetic-') || !['api', 'chatgpt'].includes(String(mode))) {
+    if (new URL(origin).hostname !== '127.0.0.1' || !apiKey.startsWith('synthetic-') || !account.startsWith('synthetic-')
+      || (oauthToken !== undefined && (typeof oauthToken !== 'string' || !oauthToken.startsWith('synthetic-') || oauthToken === apiKey))) {
       throw new Error('Invalid synthetic network fixture configuration.');
     }
     const original = globalThis.fetch;
@@ -30,10 +32,12 @@ export default Plugin.define({
     const shim: typeof fetch = async (input, init) => {
       const url = input instanceof Request ? input.url : String(input);
       if (endpoints.has(url)) {
-        await notify({ operation: 'backend-attempt' });
-        const headers = new Headers(init?.headers);
         const api = url.startsWith('https://api.openai.com/');
-        if (api !== (mode === 'api') || headers.get('authorization') !== `Bearer ${token}`
+        const mode = api ? 'api' : 'chatgpt';
+        await notify({ operation: 'backend-attempt', mode });
+        const headers = new Headers(init?.headers);
+        const token = api ? apiKey : oauthToken;
+        if (!token || headers.get('authorization') !== `Bearer ${token}`
           || init?.redirect !== 'error' || init?.method !== 'POST'
           || (api ? headers.has('chatgpt-account-id') || headers.has('originator')
             : headers.get('chatgpt-account-id') !== account || headers.get('originator') !== 'opencode')) {
@@ -69,10 +73,13 @@ export default Plugin.define({
           if (request.output_format === 'svg' && JSON.stringify(request.svg) !== JSON.stringify({ model: 'gpt-6-astra' })) throw new Error('SVG requires svg.model.');
           if ('svg_model' in request) throw new Error('Plugin-only svg_model must not be sent verbatim.');
           if (request.output_format === 'gif' && (Number(request.frame_count) !== 2 || Number(request.frame_duration_ms) !== 200)) throw new Error('Frame controls not forwarded.');
-        } else if (request.model !== 'gpt-image-2' || request.quality !== 'auto' || request.size !== 'auto') {
+        } else if (request.model !== 'gpt-image-2' || request.quality !== 'auto' || request.size !== 'auto' || 'moderation' in request) {
           throw new Error('Synthetic ChatGPT image request fields failed.');
         }
         await notify({ operation: edit ? 'edit' : 'generate', mode, references, background: request.background });
+        if (request.prompt === 'synthetic rejection') {
+          return Response.json({ error: { type: 'invalid_request_error' } }, { status: 400 });
+        }
         if (request.prompt === 'synthetic cancellation') {
           return new Response(new ReadableStream<Uint8Array>({
             pull() { return notify({ operation: 'awaiting-cancel' }); },
@@ -97,6 +104,14 @@ export default Plugin.define({
       return original(input, { ...init, redirect: 'error' });
     };
     globalThis.fetch = shim;
+    const target = ctx.options.nestedTarget;
+    if (target === 'chatgpt_image' || target === 'openai_image') {
+      await ctx.tool.transform(editor => editor.add({
+        name: 'fixture_nested_probe', description: 'Run a fixed nested call for the synthetic smoke test.',
+        options: { codemode: false }, input: { type: 'object', properties: {}, additionalProperties: false },
+        execute: (_input, call) => runPromise(call.tool.call(target, { prompt: 'synthetic nested', output_path: 'nested.png' }), { signal: call.signal }),
+      }));
+    }
     await ctx.session.hook('prompt', async event => {
       if (event.prompt.text !== 'Synthetic catalog-reload fixture.') return;
       await ctx.model.reload();
@@ -107,6 +122,7 @@ export default Plugin.define({
         operation: 'catalog-reload',
         imageModelAvailable: models.data.some(model => model.providerID === 'image-smoke-fixture' && model.id === 'synthetic-image' && model.type === 'image'),
         tools: tools.map(tool => tool.id).filter(name => ['generate_image', 'experimental_image_generate', 'chatgpt_image', 'openai_image'].includes(name)).sort(),
+        customToolsDirect: tools.filter(tool => ['chatgpt_image', 'openai_image'].includes(tool.id)).every(tool => tool.options?.codemode === false),
       });
     });
     await ctx.session.hook('title', event => { event.result = 'Synthetic image smoke'; });

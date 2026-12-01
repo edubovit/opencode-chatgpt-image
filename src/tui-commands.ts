@@ -2,32 +2,40 @@ import type { Plugin } from "@opencode/plugin/tui"
 
 export function registerImageCommands(context: Plugin.Context): () => void {
   let disposed = false
+  const currentSession = () => {
+    const route = context.ui.router.current()
+    if (route.type === "session") return context.data.session.get(route.sessionID)
+  }
   context.keymap.layer(() => ({
     mode: "global",
     commands: ([
-      ["on", "Enable image tools"],
-      ["off", "Disable image tools"],
-      ["status", "Image tools status"],
-    ] as const).map(([action, title]) => ({
+      ["chatgpt", "Use ChatGPT subscription", "Image requests use your subscription quota."],
+      ["api", "Use paid OpenAI API", "Image requests are billed separately to your OpenAI API account."],
+      ["off", "Disable image tools", "Turn off image tools for this session."],
+      ["status", "Image tools status", "Show the current and default image modes."],
+    ] as const).map(([action, title, description]) => ({
       id: `opencode-chatgpt-image.${action}`,
       title,
-      description: `Run /images ${action} for this session without changing the draft prompt.`,
+      description: `/images ${action}: ${description}`,
       group: "Images",
       palette: true,
-      enabled: () => !disposed && context.ui.router.current().type === "session",
+      enabled: () => !disposed && currentSession() !== undefined,
       async run() {
         if (disposed) return
-        const route = context.ui.router.current()
-        if (route.type !== "session") return
+        const session = currentSession()
+        if (!session) return
+        const { id: sessionID, location: { directory } } = session
         try {
-          await context.client.session.command({ sessionID: route.sessionID, name: "images", text: action })
+          await context.client.session.command({ sessionID, name: "images", text: action })
         } catch {
           if (disposed) return
-          const current = context.ui.router.current()
-          if (current.type !== "session" || current.sessionID !== route.sessionID) return
+          const current = currentSession()
+          if (current?.id !== sessionID || current.location.directory !== directory) return
           context.ui.toast.show({
             title: "Images",
-            message: "Could not complete the image-tools command. Check /images status.",
+            message: action === "api"
+              ? "Could not confirm paid API mode. Set or check apiKey in the image plugin options, then run /images status."
+              : "Could not complete the image-tools command. Check /images status.",
             variant: "error",
           })
         }

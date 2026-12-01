@@ -62,7 +62,7 @@ async function run(input: Record<string, unknown>): Promise<void> {
   })], { cwd: directory, encoding: "utf8", timeout: 30_000, windowsHide: true }))
   const sessionID: unknown = session.data?.id
   if (typeof sessionID !== "string" || !sessionID.startsWith("ses")) throw new Error("Live smoke session was not created.")
-  execFileSync(executable, ["api", "post", `/api/session/${sessionID}/command`, "--data", JSON.stringify({ name: "images", text: "on" })], {
+  execFileSync(executable, ["api", "post", `/api/session/${sessionID}/command`, "--data", JSON.stringify({ name: "images", text: "chatgpt" })], {
     cwd: directory, encoding: "utf8", timeout: 30_000, windowsHide: true,
   })
   const args = ["run", "--session", sessionID, "--format", "json", "--agent", "image-smoke", "--model", "openai/gpt-6-astra", "--title", "ChatGPT image live smoke", "--auto", JSON.stringify(input)]

@@ -11,7 +11,7 @@ import { tmpdir } from "node:os"
 import { test, type TestContext } from "node:test"
 import type { ToolContext } from "@opencode/plugin/promise/tool"
 import { createApiImageTool } from "../src/api-tool.ts"
-import { parseConfig } from "../src/config.ts"
+import { parseConfig, type ImageMode } from "../src/config.ts"
 import type { ImageContext } from "../src/tool.ts"
 import { gifFixture, svgFixture } from "./fixtures/formats.ts"
 
@@ -46,12 +46,12 @@ test("SVG authoring-model denial blocks dispatch, without fallback", async t => 
   assert.equal(f.requests, 0)
 })
 
-async function fixture(t: TestContext, defaults: Record<string, unknown> = {}, options: { allowExternalReferences?: boolean } = {}) {
+async function fixture(t: TestContext, defaults: Record<string, unknown> = {}, options: { allowExternalReferences?: boolean; defaultMode?: ImageMode } = {}) {
   const directory = await mkdtemp(join(tmpdir(), "openai-image-tool-"))
   t.after(() => rm(directory, { recursive: true, force: true }))
-  const config = parseConfig({ mode: "api", apiKey: key, defaults, ...options })
-  assert.equal(config.mode, "api")
-  if (config.mode !== "api") throw new Error("Expected API fixture")
+  const { apiKey, defaults: apiDefaults, allowExternalReferences } = parseConfig({ defaultMode: "api", apiKey: ` ${key} `, defaults, ...options })
+  assert.ok(apiKey)
+  const config = { apiKey, defaults: apiDefaults, allowExternalReferences }
   const permissions: Parameters<ImageContext["permission"]["assert"]>[0][] = []
   const updates: unknown[] = []
   let location = directory
@@ -96,8 +96,8 @@ async function fixture(t: TestContext, defaults: Record<string, unknown> = {}, o
   }
 }
 
-test("API defaults use paid generation without host OAuth or exposing the key", async t => {
-  const f = await fixture(t)
+test("the API tool can use a key retained under an off default without host OAuth or exposing the key", async t => {
+  const f = await fixture(t, {}, { defaultMode: "off" })
   f.fetch(async (url, init) => {
     assert.equal(String(url), "https://api.openai.com/v1/images/generations")
     assert.deepEqual(f.permissions.map(input => input.action), ["openai_image", "edit"])
@@ -412,7 +412,8 @@ for (const action of ["openai_image", "read", "edit"]) {
 }
 
 for (const extra of [
-  { apiKey: key }, { mode: "chatgpt" }, { endpoint: "https://example.invalid" }, { baseURL: "https://example.invalid" },
+  { apiKey: key }, { defaultMode: "chatgpt" }, { mode: "chatgpt" }, { enabledByDefault: true },
+  { endpoint: "https://example.invalid" }, { baseURL: "https://example.invalid" },
   { stream: true }, { n: 0 }, { n: 1.5 }, { quality: "wrong" }, { output_format: "gif" },
   { reference_images: Array(17).fill("ref.png") }, { reference_images: [null] },
   { mask: "mask.png" }, { markup: "markup.png" },

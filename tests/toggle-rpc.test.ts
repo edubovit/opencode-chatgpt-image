@@ -9,9 +9,8 @@ type StatusEvent = RpcEventPayload<typeof ImageToggleRpc, "status">
 
 const status: ToggleStatus = {
   sessionID: "ses_visible",
-  enabled: false,
-  enabledByDefault: true,
-  tool: "chatgpt_image",
+  mode: "off",
+  defaultMode: "chatgpt",
 }
 
 function fixture() {
@@ -29,7 +28,7 @@ function fixture() {
             on(name: "status", callback: (event: StatusEvent) => void) {
               assert.equal(name, "status")
               listener = callback
-              return () => { disposed = true; listener = undefined }
+              return () => { disposed = true }
             },
           },
         }
@@ -80,23 +79,26 @@ test("toggle RPC exposes only a strict status event, without methods", () => {
   const schema = ImageToggleRpc.events.status.schema
   assert.equal(schema.type, "object")
   assert.equal(schema.additionalProperties, false)
-  assert.deepEqual(schema.required, ["sessionID", "enabled", "enabledByDefault", "tool"])
+  assert.deepEqual(schema.required, ["sessionID", "mode", "defaultMode"])
   assert.deepEqual(Object.keys(schema.properties), schema.required)
+  assert.deepEqual(schema.properties.sessionID, { type: "string" })
+  for (const property of [schema.properties.mode, schema.properties.defaultMode]) {
+    assert.equal(property.type, "string")
+    assert.deepEqual([...property.enum].sort(), ["api", "chatgpt", "off"])
+  }
 })
 
-test("status toasts show effective/default states and the selected tool", () => {
+test("status toasts distinguish the subscription, paid API and off for both mode fields", () => {
   const f = fixture()
-  for (const enabled of [true, false]) {
-    for (const enabledByDefault of [true, false]) {
-      f.emit({ ...status, enabled, enabledByDefault, tool: "openai_image" })
+  const modes = [["off", "Off"], ["chatgpt", "ChatGPT subscription"], ["api", "Paid OpenAI API"]] as const
+  const expected = []
+  for (const [mode, label] of modes) {
+    for (const [defaultMode, defaultLabel] of modes) {
+      f.emit({ ...status, mode, defaultMode })
+      expected.push({ title: "Images", message: `${label} (default: ${defaultLabel})`, variant: "info" })
     }
   }
-  assert.deepEqual(f.toasts, [
-    { title: "Images", message: "ON (default ON; openai_image)", variant: "info" },
-    { title: "Images", message: "ON (default OFF; openai_image)", variant: "info" },
-    { title: "Images", message: "OFF (default ON; openai_image)", variant: "info" },
-    { title: "Images", message: "OFF (default OFF; openai_image)", variant: "info" },
-  ])
+  assert.deepEqual(f.toasts, expected)
   f.cleanup()
 })
 
@@ -132,8 +134,14 @@ test("location filtering follows the session rather than the plugin instance", (
 
 test("malformed JSON-schema payloads are ignored without stopping the listener", () => {
   const f = fixture()
-  for (const data of [{}, { ...status, enabled: "false" }, { ...status, enabledByDefault: null }, { ...status, tool: 1 }, { ...status, sessionID: false }]) {
-    f.emit(data)
+  for (const data of [
+    null, [], {}, { sessionID: status.sessionID, mode: "off" },
+    { ...status, mode: "on" }, { ...status, defaultMode: "synthetic-private-token" },
+    { ...status, mode: false }, { ...status, defaultMode: null }, { ...status, sessionID: 1 },
+    { ...status, apiKey: "synthetic-private-token" }, { ...status, tool: "openai_image" },
+    { sessionID: status.sessionID, enabled: true, enabledByDefault: true, tool: "chatgpt_image" },
+  ]) {
+    f.emit(data as StatusEvent["data"])
   }
   assert.deepEqual(f.toasts, [])
   f.emit()
@@ -141,7 +149,7 @@ test("malformed JSON-schema payloads are ignored without stopping the listener",
   f.cleanup()
 })
 
-test("cleanup unsubscribes without changing any session state", () => {
+test("cleanup unsubscribes and ignores late delivery to a captured listener", () => {
   const f = fixture()
   assert.equal(f.disposed, false)
   f.cleanup()

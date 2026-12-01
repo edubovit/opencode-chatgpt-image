@@ -1,7 +1,7 @@
 import { realpath } from "node:fs/promises"
 import { basename, extname } from "node:path"
 import type { Info } from "@opencode/plugin/promise/tool"
-import { apiParameterProperties, clearableApiParameters, resolveApiParameters, type PluginConfig } from "./config.ts"
+import { apiParameterProperties, clearableApiParameters, resolveApiParameters, type ApiDefaults } from "./config.ts"
 import { generateApiImages, type ImageUpload } from "./openai.ts"
 import { resolveOutputPath, writeImage } from "./files.ts"
 import { fileResources, fileSave, prepareReference, readReference, type Reference } from "./references.ts"
@@ -9,7 +9,7 @@ import { sessionWorktree, waitFor, type ImageContext } from "./tool.ts"
 import { ImageRequestError } from "./image-response.ts"
 import { referenceAdvice } from "./attachments.ts"
 
-type ApiConfig = Extract<PluginConfig, { mode: "api" }>
+type ApiConfig = { apiKey: string; defaults: ApiDefaults; allowExternalReferences: boolean }
 const fileFields = ["prompt", "output_path", "reference_images", "mask", "markup"]
 
 function parseInput(value: unknown) {
