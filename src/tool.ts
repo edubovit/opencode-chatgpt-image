@@ -2,7 +2,7 @@ import { realpath } from "node:fs/promises"
 import { basename, relative } from "node:path"
 import type { Plugin } from "@opencode/plugin"
 import type { Info } from "@opencode/plugin/promise/tool"
-import { createAuthResolver, type Connections } from "./auth.ts"
+import { prepareCodexAuth, type Connections } from "./auth.ts"
 import { generateImage } from "./codex.ts"
 import { resolveOutputPath, writeImage } from "./files.ts"
 import { fileResources, fileSave, prepareReference, readReference } from "./references.ts"
@@ -10,7 +10,7 @@ import { ImageRequestError } from "./image-response.ts"
 import { referenceAdvice } from "./attachments.ts"
 
 export type ImageContext = {
-  location: { directory: string; project: { id: string; directory: string } }
+  location: { directory: string; workspaceID?: string; project: { id: string; directory: string } }
   integration: { connection: Connections }
   permission: Pick<Plugin.Context["permission"], "assert">
   session: Pick<Plugin.Context["session"], "get" | "context">
@@ -19,6 +19,9 @@ export type ImageContext = {
 type ImageSession = Awaited<ReturnType<ImageContext["session"]["get"]>>
 
 export function sessionWorktree(location: ImageContext["location"], session: ImageSession) {
+  if (location.workspaceID !== undefined) {
+    throw new Error("Image tools require a server-local Location. Workspace connector files are not supported. No image request was made.")
+  }
   if (relative(location.directory, session.location.directory) !== "" || location.project.id !== session.projectID) {
     throw new Error("The image tool location does not match the session. No image request was made.")
   }
@@ -76,15 +79,14 @@ export function createImageTool(
   fetcher: typeof fetch = fetch,
   allowExternalReferences = true,
 ): Info {
-  const resolveAuth = createAuthResolver(ctx.integration.connection)
   return {
     name: "chatgpt_image",
-    description: "Generate or edit one PNG using the active OpenAI Codex subscription login. Only generate when the user requests an image. Consumes Codex allowance. Optional reference_images uploads up to five PNG/JPEG/WebP session attachments, files or public HTTPS images (10 MiB each). External local references are enabled by default, subject to file permissions and allowExternalReferences configuration. output_path must be a new .png inside the session directory. Describe dimensions/style in the prompt; exact model, quality and size are backend-controlled and unverified. No API-key fallback. Do not automatically retry failures: the backend may already have consumed quota. " + referenceAdvice,
+    description: "Generate or edit one PNG using the active OpenAI Codex subscription login. Only generate when the user requests an image. Consumes Codex allowance. Optional reference_images uploads up to five PNG/JPEG/WebP session attachments, files or public HTTPS images (10 MiB each). External local references are enabled by default, subject to file permissions and allowExternalReferences configuration. Relative paths use the server-local Location directory; output_path must be a new .png inside it. Workspace connectors are not supported. Describe dimensions/style in the prompt; exact model, quality and size are backend-controlled and unverified. No API-key fallback. Do not automatically retry failures: the backend may already have consumed quota. " + referenceAdvice,
     input: {
       type: "object",
       properties: {
         prompt: { type: "string", minLength: 1, maxLength: 32_000, description: "Image description or editing instructions. Include the desired aspect ratio here." },
-        output_path: { type: "string", minLength: 1, description: "New .png path inside the session directory, for example output/hero.png. Existing files are never overwritten." },
+        output_path: { type: "string", minLength: 1, description: "New .png path inside the server-local Location directory, for example output/hero.png. Existing files are never overwritten." },
         reference_images: { type: "array", maxItems: 5, items: { type: "string", minLength: 1 }, description: "Exact attachment: handles from Available session images, local paths, or public HTTPS URLs. Upload order defines image 1, image 2, etc. in the editing prompt. External local paths require allowExternalReferences." },
         background: { type: "string", enum: ["opaque", "transparent"], description: "Requested background, default opaque." },
       },
@@ -101,7 +103,7 @@ export function createImageTool(
       let submitted = false
       try {
         signal.throwIfAborted()
-        const session = await waitFor(signal, () => ctx.session.get({ sessionID: call.sessionID }))
+        const session = await waitFor(signal, () => ctx.session.get({ sessionID: call.sessionID }, { signal }))
         const directory = session.location.directory
         const worktree = sessionWorktree(ctx.location, session)
         const root = await realpath(directory)
@@ -121,23 +123,24 @@ export function createImageTool(
         signal.throwIfAborted()
         const images: string[] = []
         let attachments: ReturnType<ImageContext["session"]["context"]> | undefined
-        const loadAttachments = () => attachments ??= ctx.session.context({ sessionID: call.sessionID })
+        const loadAttachments = () => attachments ??= ctx.session.context({ sessionID: call.sessionID }, { signal })
         for (const reference of references) {
           const image = await readReference(reference, signal, 10 * 1024 * 1024, assert, loadAttachments)
           images.push(`data:${image.mime};base64,${image.bytes.toString("base64")}`)
         }
-        const auth = await waitFor(signal, resolveAuth)
+        const confirmAuth = await waitFor(signal, () => prepareCodexAuth(ctx.integration.connection))
         signal.throwIfAborted()
         const checkLocation = async () => {
           signal.throwIfAborted()
-          const current = await waitFor(signal, () => ctx.session.get({ sessionID: call.sessionID }))
+          const current = await waitFor(signal, () => ctx.session.get({ sessionID: call.sessionID }, { signal }))
           if (current.location.directory !== directory || current.projectID !== session.projectID) {
             throw new Error("The session moved during image generation. No output was written; do not automatically retry.")
           }
           signal.throwIfAborted()
         }
-        await checkLocation()
         await waitFor(signal, () => call.progress({ status: "generating", output_path: output }))
+        const auth = await waitFor(signal, confirmAuth)
+        await checkLocation()
         submitted = true
         const result = await generateImage({ prompt: input.prompt, background: input.background, images }, auth, signal, fetcher)
         await checkLocation()

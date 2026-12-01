@@ -4,7 +4,7 @@ Generate and edit images in OpenCode using either your ChatGPT subscription or t
 
 ## Install
 
-Targets OpenCode 2.3.2. Use Node.js 24+ and npm for this checkout:
+Targets OpenCode 2.4.3. Use Node.js 24+ and npm for this checkout:
 
 ```sh
 npm ci --ignore-scripts
@@ -23,7 +23,7 @@ The repository deliberately contains no `opencode.json`. Register the checkout *
 
 The tools are never registered together. An optional API key in `chatgpt` mode is unused. Neither mode falls back to the other, switches accounts, or automatically retries requests.
 
-While loaded, the plugin removes OpenCode's `experimental_image_generate` tool, including when its own configuration is invalid or the session toggle is off. Unloading or failing to load the plugin can restore the native tool. To keep it disabled independently, add `"-opencode.tool.image-generate"` to your existing `plugins` array. This does not disable providers, authentication, reading images, or previews, and does not cancel jobs already started.
+While loaded, the plugin removes OpenCode's `generate_image` tool from the registry, including Code Mode, even when the plugin configuration is invalid or the session toggle is off. Unloading or failing to load the plugin can restore the native tool. To keep it disabled independently, add `"-opencode.tool.image-generate"` to your existing `plugins` array. This does not disable providers, authentication, reading images, or previews, and does not cancel jobs already started.
 
 ### ChatGPT subscription
 
@@ -104,11 +104,11 @@ Overrides affect only the current session in the loaded plugin instance. Other s
 
 > Use openai_image to change only the cup color to red, using output/cup.png as a reference. Save it to output/red-cup.png.
 
-Both tools require `prompt` (1–32,000 characters) and `output_path`. Output paths must stay inside the session directory, including resolved symbolic links. Existing outputs are never overwritten. Generation stays in the foreground and returns image attachments directly; there are no presets or automatic output filenames.
+Both tools require `prompt` (1–32,000 characters) and `output_path`. Relative paths use the session's **server-local Location directory**, not an experimental working-directory override or a paired machine. Workspace-backed Locations are unsupported. Output paths must stay inside the Location directory, including resolved symbolic links. Existing outputs are never overwritten. Generation stays in the foreground and returns image attachments directly.
 
 ### Reference inputs
 
-References accept local PNG/JPEG/WebP paths or public HTTPS image URLs. URL downloads require `webfetch` permission, enforce byte and time limits, and never forward OpenAI credentials. HTTP, URL credentials, private-network destinations, and unsafe redirects are rejected.
+References accept local PNG/JPEG/WebP paths or public HTTPS image URLs. Each URL and redirect requires `webfetch` permission. A URL containing a query or wildcard is checked in full but is not offered as a saved approval. Downloads enforce byte and time limits and never forward OpenAI credentials. HTTP, URL credentials, private-network destinations, and unsafe redirects are rejected.
 
 Local references outside the session directory are enabled by default, subject to `external_directory` and `read` permissions. Set `"allowExternalReferences": false` in the plugin's `options` to restrict local inputs to the session directory. This does not permit outside output paths. Masks and markup accept the same source forms, but must be PNG.
 

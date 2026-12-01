@@ -75,6 +75,7 @@ async function fixture(t: TestContext, defaults: Record<string, unknown> = {}, o
     sessionID: "ses_test" as ToolContext["sessionID"], agent: "build" as ToolContext["agent"],
     messageID: "msg_test" as ToolContext["messageID"], id: "call_test" as ToolContext["id"],
     signal: controller.signal, async progress(update) { updates.push(update) },
+    tool: { call() { throw new Error("Unexpected nested tool call") } },
   }
   let fetcher: typeof fetch = async (_, init) => {
     const n = init?.body instanceof FormData ? Number(init.body.get("n")) : Number(JSON.parse(String(init?.body)).n)
@@ -86,7 +87,7 @@ async function fixture(t: TestContext, defaults: Record<string, unknown> = {}, o
     return fetcher(url, init)
   })
   return {
-    directory, permissions, updates, controller, lifetime, tool, ctx,
+    directory, permissions, updates, controller, lifetime, tool, ctx, call,
     get requests() { return requests }, get oauthReads() { return oauthReads },
     move(value: string) { location = value },
     fetch(value: typeof fetch) { fetcher = value },
@@ -543,4 +544,41 @@ test("session movement after generation prevents writing at the stale location",
   })
   await assert.rejects(f.run(), /session moved/)
   await assert.rejects(lstat(join(f.directory, "output")), { code: "ENOENT" })
+})
+
+test("API stops before billing when the session moves during progress", async t => {
+  const f = await fixture(t)
+  t.mock.method(f.call, "progress", async () => {
+    await new Promise(resolve => setImmediate(resolve))
+    f.move(join(f.directory, "moved"))
+  })
+  await assert.rejects(f.run(), /session moved/)
+  assert.equal(f.requests, 0)
+})
+
+test("API rejects workspace connectors before resolving host paths or billing", async t => {
+  const f = await fixture(t)
+  const directory = join(f.directory, "not-on-server")
+  f.ctx.location = { ...f.ctx.location, directory, workspaceID: "workspace_test" }
+  f.move(directory)
+  await assert.rejects(f.run(), /server-local Location/)
+  assert.deepEqual(f.permissions, [])
+  assert.equal(f.requests, 0)
+})
+
+test("unload aborts the host session location read before API dispatch", async t => {
+  const f = await fixture(t)
+  let hostAborted = false
+  f.ctx.session.get = async (_, options) => {
+    const signal = options?.signal
+    assert.ok(signal)
+    return new Promise((_, reject) => {
+      signal.addEventListener("abort", () => { hostAborted = true; reject(signal.reason) }, { once: true })
+      f.lifetime.abort()
+    })
+  }
+  await assert.rejects(f.run(), /cancelled/)
+  assert.ok(hostAborted)
+  assert.deepEqual(f.permissions, [])
+  assert.equal(f.requests, 0)
 })

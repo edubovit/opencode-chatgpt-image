@@ -184,12 +184,13 @@ export async function readReference(reference: Reference, signal: AbortSignal, l
   try {
     if (signal.aborted) throw new DOMException("Reference download cancelled. No OpenAI request was made.", "AbortError");
     let url = referenceURL(reference.url);
-    await abortable(signal, () => authorize("webfetch", [url.href]));
+    const authorizeURL = () => authorize("webfetch", [url.href], /[*?]/.test(url.href) ? [] : [url.href]);
+    await abortable(signal, authorizeURL);
     timer = setTimeout(() => deadline.abort(new ReferenceDownloadError("Timed out after 30 seconds")), 30_000);
     timer.unref();
     const downloadSignal = AbortSignal.any([signal, deadline.signal]);
     for (let redirects = 0; ; redirects++) {
-      if (redirects) await abortable(downloadSignal, () => authorize("webfetch", [url.href]));
+      if (redirects) await abortable(downloadSignal, authorizeURL);
       let result: Download;
       try {
         result = await abortable(downloadSignal, () => download(url, downloadSignal, limit));

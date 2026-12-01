@@ -8,7 +8,10 @@ import { attachmentManifest } from "./attachments.ts"
 export default Plugin.define({
   id: "opencode-chatgpt-image",
   async setup(ctx) {
-    await ctx.tool.transform(editor => editor.remove("experimental_image_generate"))
+    await ctx.tool.transform(editor => {
+      editor.remove("generate_image")
+      editor.remove("experimental_image_generate")
+    })
     let config: PluginConfig
     try {
       config = parseConfig(ctx.options)
@@ -25,7 +28,7 @@ export default Plugin.define({
         if (!definition || lifetime.signal.aborted) return
         try {
           const signal = AbortSignal.any([lifetime.signal, AbortSignal.timeout(5000)])
-          const messages = await waitFor(signal, () => ctx.session.context({ sessionID: event.sessionID }))
+          const messages = await waitFor(signal, () => ctx.session.context({ sessionID: event.sessionID }, { signal }))
           definition.description += `\n${attachmentManifest(messages)}`
         } catch {
           definition.description += "\nSession attachment list unavailable. Do not guess attachment handles or silently omit requested references."

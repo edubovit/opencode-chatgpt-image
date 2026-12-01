@@ -7,7 +7,9 @@ import type { Info, ToolContext, ToolEditor } from "@opencode/plugin/promise/too
 import plugin from "../index.ts"
 
 const key = "synthetic-api-key-never-live"
-const native = "experimental_image_generate"
+const native = "generate_image"
+const legacy = "experimental_image_generate"
+const initOrder = [`remove:${native}`, `remove:${legacy}`, "options"]
 
 function fixture(options: Context["options"]) {
   const transforms = new Set<Parameters<Context["tool"]["transform"]>[0]>()
@@ -20,7 +22,7 @@ function fixture(options: Context["options"]) {
   let loadContext: Context["session"]["context"] = async () => []
   let registrations = 0
   const unused = () => { throw new Error("Unexpected host capability access") }
-  const original = [native, "unrelated_tool"].map(name => ({ name, description: name, input: { type: "object" }, execute: unused }))
+  const original = [native, legacy, "unrelated_tool"].map(name => ({ name, description: name, input: { type: "object" }, execute: unused }))
   const editor: ToolEditor = {
     add(tool) { operations.push(`add:${tool.name}`); catalog.set(tool.name, tool) },
     remove(id) { operations.push(`remove:${id}`); catalog.delete(id) },
@@ -42,7 +44,7 @@ function fixture(options: Context["options"]) {
       },
     },
     session: {
-      context: (async input => { contextReads++; return loadContext(input) }) satisfies Context["session"]["context"],
+      context: (async (input, options) => { contextReads++; return loadContext(input, options) }) satisfies Context["session"]["context"],
       hook: (async (name, handler) => {
         hooks.add(name)
         handlers.set(name, [...(handlers.get(name) ?? []), handler as (event: SessionContext) => Promise<void> | void])
@@ -113,12 +115,24 @@ test("request-local attachment lists respect toggles, session scope and sanitize
   assert.equal(await request("ses_a", "compaction"), f.catalog.get("chatgpt_image")!.description)
   assert.equal(await request("ses_b", "compaction"), "")
   assert.equal(await request("ses_a", "context", false), "")
+  assert.equal(await request("ses_a", "generate", false), "")
   assert.equal(f.contextReads, reads)
   await enable("ses_error")
   const failure = await request("ses_error", "context")
   assert.match(failure, /list unavailable/)
   assert.equal(failure.includes("secret-host-failure"), false)
+  const started = Promise.withResolvers<AbortSignal>()
+  f.loadContext(async (_input, options) => {
+    const signal = options?.signal
+    assert.ok(signal)
+    started.resolve(signal)
+    return new Promise((_resolve, reject) => signal.addEventListener("abort", () => reject(signal.reason), { once: true }))
+  })
+  const pending = request("ses_a", "context")
+  const signal = await started.promise
   await cleanup?.()
+  assert.equal(signal.aborted, true)
+  assert.match(await pending, /list unavailable/)
   assert.equal(await request("ses_a", "context"), "")
 })
 
@@ -127,7 +141,7 @@ for (const options of [{}, { apiKey: key }, { mode: "chatgpt", apiKey: key }, { 
     const f = fixture(options)
     const cleanup = await plugin.setup(f.ctx)
     assert.equal(f.registrations, 2)
-    assert.deepEqual(f.operations.slice(0, 2), [`remove:${native}`, "options"])
+    assert.deepEqual(f.operations.slice(0, 3), initOrder)
     assert.equal(f.catalog.has(native), false)
     assert.equal(f.catalog.has("unrelated_tool"), true)
     assert.deepEqual(f.tools.map(tool => tool.name), ["chatgpt_image"])
@@ -148,7 +162,7 @@ test("API mode registers only openai_image and session controls without accessin
   const f = fixture({ mode: "api", apiKey: key, allowExternalReferences: true, enabledByDefault: false })
   const cleanup = await plugin.setup(f.ctx)
   assert.equal(f.registrations, 2)
-  assert.deepEqual(f.operations.slice(0, 2), [`remove:${native}`, "options"])
+  assert.deepEqual(f.operations.slice(0, 3), initOrder)
   assert.equal(f.catalog.has(native), false)
   assert.equal(f.catalog.has("unrelated_tool"), true)
   assert.deepEqual(f.tools.map(tool => tool.name), ["openai_image"])
@@ -172,6 +186,7 @@ for (const mode of ["api", "chatgpt"]) {
       sessionID: "ses_test" as ToolContext["sessionID"], agent: "build" as ToolContext["agent"],
       messageID: "msg_test" as ToolContext["messageID"], id: "call_test" as ToolContext["id"],
       signal: new AbortController().signal, async progress() { throw new Error("Unexpected progress after unload") },
+      tool: { call() { throw new Error("Unexpected nested tool call") } },
     }
     await assert.rejects(f.tools[0]!.execute({ prompt: "Test", output_path: "new.png" }, call), /cancelled/)
   })
@@ -195,7 +210,7 @@ for (const options of [
     const warnings = t.mock.method(console, "warn", () => {})
     assert.equal(await plugin.setup(f.ctx), undefined)
     assert.equal(f.registrations, 1)
-    assert.deepEqual(f.operations, [`remove:${native}`, "options"])
+    assert.deepEqual(f.operations, initOrder)
     assert.equal(f.catalog.has(native), false)
     assert.equal(f.catalog.has("unrelated_tool"), true)
     assert.deepEqual(f.tools, [])
@@ -217,11 +232,12 @@ for (const options of [{}, { mode: "api", apiKey: key }, { mode: "api" }]) {
     for (let i = 0; i < 3; i++) {
       f.reload()
       assert.equal(f.catalog.has(native), false)
+      assert.equal(f.catalog.has(legacy), false)
       assert.equal(f.catalog.has("unrelated_tool"), true)
       assert.deepEqual(f.tools.map(tool => tool.name), selected)
     }
     await cleanup?.()
     f.disposeScope()
-    assert.deepEqual([...f.catalog.keys()], [native, "unrelated_tool"])
+    assert.deepEqual([...f.catalog.keys()], [native, legacy, "unrelated_tool"])
   })
 }

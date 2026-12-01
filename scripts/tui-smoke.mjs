@@ -137,12 +137,9 @@ function keys(value) {
 
 async function palette(title) {
   keys('\x10');
-  await seen('Commands');
+  await seen('Search commands');
   keys(title);
-  await until(async () => {
-    const text = await screen();
-    return text.includes('Images') && text.split(title).length >= 3;
-  }, `Palette action was not ready: ${title}`);
+  await until(async () => (await screen()).split('\n').some(row => row.includes(title) && row.includes('Images')), `Palette action was not ready: ${title}`);
   screenshots.push({ stage: `${title}: palette`, screen: await screen() });
 }
 
@@ -207,6 +204,7 @@ try {
   stage = 'production plugin loading';
   await until(async () => (await api('/api/plugin')).data.some(plugin => plugin.id === 'opencode-chatgpt-image' && plugin.state.status === 'active' && plugin.features.tui), 'Production TUI companion was not discovered.');
   const plugins = (await api('/api/plugin')).data;
+  assert(plugins.some(plugin => plugin.id === 'synthetic-image-network' && plugin.state.status === 'active'), 'Synthetic network guard is no longer active.');
   assert(plugins.every(plugin => plugin.source.type === 'builtin' || ['synthetic-image-network', 'opencode-chatgpt-image'].includes(plugin.id)), 'Unexpected external plugin loaded.');
   const models = (await api('/api/model?types=chat&types=image')).data;
   assert.equal(models.length, 1);
@@ -232,7 +230,7 @@ try {
   stage = 'palette registration readiness';
   await palette('Enable image tools');
   keys('\x1b');
-  await until(async () => !(await screen()).includes('Commands'), 'Palette did not close.');
+  await until(async () => !(await screen()).includes('Enable image tools'), 'Palette did not close.');
   const draft = 'IMAGE_DRAFT_SENTINEL_8a27 Keep this drafted prompt unsent.';
   keys(draft);
   await seen(draft);
@@ -240,6 +238,8 @@ try {
   screenshots.push({ stage: 'draft before actions', screen: await screen() });
   for (const [title, enabled] of [['Enable image tools', true], ['Image tools status', true], ['Disable image tools', false], ['Image tools status', false]]) {
     stage = title;
+    const expectedToast = `${enabled ? 'ON' : 'OFF'} (default OFF; openai_image)`;
+    await until(async () => !(await screen()).includes(expectedToast), 'Previous status toast did not clear.');
     const before = statuses.length;
     await palette(title);
     keys('\r');
@@ -247,8 +247,11 @@ try {
     assert.equal(statuses.length, before + 1, 'Palette action emitted duplicate status events.');
     assert.deepEqual(statuses[before].data, { sessionID: session, enabled, enabledByDefault: false, tool: 'openai_image' });
     assert.equal(resolve(statuses[before].location.directory), workspace);
-    await seen(`${enabled ? 'ON' : 'OFF'} (default OFF; openai_image)`);
-    await until(async () => !(await screen()).includes('Commands') && (await screen()).split('\n').includes(draftLine), `${title} did not preserve the exact draft row.`);
+    await seen(expectedToast);
+    await until(async () => {
+      const text = await screen();
+      return !text.includes(title) && text.split('\n').includes(draftLine);
+    }, `${title} did not close the palette and preserve the exact draft row.`);
     screenshots.push({ stage: `${title}: preserved draft`, screen: await screen() });
     assert.equal(JSON.stringify(await api(`/api/session/${session}/context`)), history, 'Palette action changed history.');
     assert.equal(JSON.stringify(await api(`/api/session/${session}/inbox`)), inbox, 'Palette action queued a prompt.');

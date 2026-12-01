@@ -1,5 +1,5 @@
 import assert from "node:assert/strict"
-import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises"
+import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises"
 import { join } from "node:path"
 import { tmpdir } from "node:os"
 import { test, type TestContext } from "node:test"
@@ -43,6 +43,7 @@ async function fixture(t: TestContext) {
     sessionID: "ses_test" as ToolContext["sessionID"], agent: "build" as ToolContext["agent"],
     messageID: "msg_test" as ToolContext["messageID"], id: "call_test" as ToolContext["id"],
     signal: controller.signal, async progress() {},
+    tool: { call() { throw new Error("Unexpected nested tool call") } },
   }
   let fetcher: typeof fetch = async () => { requests++; return Response.json({ data: [{ b64_json: png.toString("base64") }] }) }
   return {
@@ -184,6 +185,51 @@ test("session movement after generation prevents output at the stale location", 
   await assert.rejects(readFile(join(f.directory, "output/new.png")), { code: "ENOENT" })
 })
 
+test("subscription stops before dispatch when the session moves during progress", async t => {
+  const f = await fixture(t)
+  t.mock.method(f.call, "progress", async () => {
+    await new Promise(resolve => setImmediate(resolve))
+    f.move(join(f.directory, "moved"))
+  })
+  await assert.rejects(f.run(), /session moved/)
+  assert.equal(f.requests, 0)
+})
+
+test("subscription rejects an account switch during progress without refreshing a replacement", async t => {
+  const f = await fixture(t)
+  let selected = connection
+  t.mock.method(f.ctx.integration.connection, "active", async () => selected)
+  t.mock.method(f.call, "progress", async () => {
+    await new Promise(resolve => setImmediate(resolve))
+    selected = Connection.CredentialInfo.make({ ...connection, id: Credential.ID.make("cred_other") })
+  })
+  await assert.rejects(f.run(), /account changed/)
+  assert.equal(f.credentialReads, 1)
+  assert.equal(f.requests, 0)
+})
+
+test("subscription rejects workspace connectors before resolving host paths or consuming allowance", async t => {
+  const f = await fixture(t)
+  const directory = join(f.directory, "not-on-server")
+  f.ctx.location = { ...f.ctx.location, directory, workspaceID: "workspace_test" }
+  f.move(directory)
+  await assert.rejects(f.run(), /server-local Location/)
+  assert.deepEqual(f.permissions, [])
+  assert.equal(f.credentialReads, 0)
+  assert.equal(f.requests, 0)
+})
+
+test("relative output uses the server-local Location rather than the project root", async t => {
+  const f = await fixture(t)
+  const directory = join(f.directory, "nested")
+  await mkdir(directory)
+  f.ctx.location = { ...f.ctx.location, directory }
+  f.move(directory)
+  await f.run()
+  assert.deepEqual(await readFile(join(directory, "output/new.png")), png)
+  await assert.rejects(readFile(join(f.directory, "output/new.png")), { code: "ENOENT" })
+})
+
 test("does not borrow the plugin instance's worktree for another session location", async t => {
   const f = await fixture(t)
   f.move(join(f.directory, "different"))
@@ -222,6 +268,23 @@ test("cancellation during a permission wait stops locally and never asks for lat
   release()
   await new Promise(resolve => setImmediate(resolve))
   assert.deepEqual(f.permissions, ["chatgpt_image"])
+  assert.equal(f.requests, 0)
+  assert.equal(f.credentialReads, 0)
+})
+
+test("cancelling an attachment read aborts the host session context operation", async t => {
+  const f = await fixture(t)
+  let hostAborted = false
+  f.ctx.session.context = async (_, options) => {
+    const signal = options?.signal
+    assert.ok(signal)
+    return new Promise((_, reject) => {
+      signal.addEventListener("abort", () => { hostAborted = true; reject(signal.reason) }, { once: true })
+      f.controller.abort()
+    })
+  }
+  await assert.rejects(f.run({ prompt: "Edit", output_path: "new.png", reference_images: ["attachment:msg_photo:1"] }), /cancelled/)
+  assert.ok(hostAborted)
   assert.equal(f.requests, 0)
   assert.equal(f.credentialReads, 0)
 })

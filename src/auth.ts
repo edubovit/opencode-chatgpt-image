@@ -5,17 +5,14 @@ export type Connections = Pick<Plugin.Context["integration"]["connection"], "act
 
 const loginHelp = "Connect OpenAI with a Codex browser or device login in /connect. API keys and Sign in with ChatGPT plan-sharing are not supported."
 
-export function createAuthResolver(connections: Connections): () => Promise<CodexAuth> {
-  return () => resolveAuth(connections)
-}
-
-async function resolveAuth(connections: Connections): Promise<CodexAuth> {
+export async function prepareCodexAuth(connections: Connections): Promise<() => Promise<CodexAuth>> {
   const connection = await connections.active("openai").catch(() => {
     throw new Error(`Could not read the active OpenAI connection. ${loginHelp}`)
   })
   if (connection?.type !== "credential" || connection.method !== "oauth") {
     throw new Error(loginHelp)
   }
+  const selectedID = connection.id
 
   const credential = await connections.resolve(connection).catch(() => {
     throw new Error(`OpenCode could not resolve or refresh the OpenAI credential. ${loginHelp}`)
@@ -35,14 +32,16 @@ async function resolveAuth(connections: Connections): Promise<CodexAuth> {
   if (accountID !== undefined && (typeof accountID !== "string" || !accountID.trim() || /[\r\n]/.test(accountID))) {
     throw new Error(`The Codex account metadata is invalid. ${loginHelp}`)
   }
-  const active = await connections.active("openai").catch(() => {
-    throw new Error("Could not confirm the active OpenAI account. No image request was sent.")
-  })
-  if (active?.type !== "credential" || active.id !== connection.id || active.method !== "oauth") {
-    throw new Error("The active OpenAI account changed. Run the image tool again with the intended account selected.")
-  }
-  return {
-    accessToken: credential.access,
-    ...(typeof accountID === "string" ? { accountId: accountID } : {}),
+  return async () => {
+    const active = await connections.active("openai").catch(() => {
+      throw new Error("Could not confirm the active OpenAI account. No image request was sent.")
+    })
+    if (active?.type !== "credential" || active.id !== selectedID || active.method !== "oauth") {
+      throw new Error("The active OpenAI account changed. Run the image tool again with the intended account selected.")
+    }
+    return {
+      accessToken: credential.access,
+      ...(typeof accountID === "string" ? { accountId: accountID } : {}),
+    }
   }
 }

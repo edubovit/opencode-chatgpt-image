@@ -1,13 +1,20 @@
 import assert from "node:assert/strict"
 import { test } from "node:test"
 import { Connection, Credential, Integration } from "@opencode/plugin"
-import { createAuthResolver } from "../src/auth.ts"
+import { prepareCodexAuth, type Connections } from "../src/auth.ts"
 
 const connection = Connection.CredentialInfo.make({ type: "credential", id: Credential.ID.make("cred_test"), label: "Test", method: "oauth" })
 const credential = (method = "chatgpt-browser", metadata: Record<string, unknown> = { accountID: "test-account" }) => Credential.OAuth.make({
   type: "oauth", methodID: Integration.MethodID.make(method), access: "test-access", refresh: "test-refresh",
   expires: Date.now() + 3_600_000, metadata,
 })
+
+function createAuthResolver(connections: Connections) {
+  return async () => {
+    const confirmAuth = await prepareCodexAuth(connections)
+    return confirmAuth()
+  }
+}
 
 for (const method of ["chatgpt-browser", "chatgpt-headless"]) {
   test(`reuses the active host-managed ${method} credential`, async () => {

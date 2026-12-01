@@ -126,7 +126,7 @@ test("location filtering follows the session rather than the plugin instance", (
   assert.equal(f.toasts.length, 1)
   f.directory(undefined)
   f.emit()
-  assert.equal(f.toasts.length, 2)
+  assert.equal(f.toasts.length, 1)
   f.cleanup()
 })
 

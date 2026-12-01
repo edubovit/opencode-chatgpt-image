@@ -13,7 +13,7 @@ import { gifFixture, svgFixture } from '../tests/fixtures/formats.ts';
 type Json = null | boolean | number | string | Json[] | { [key: string]: Json };
 type ObjectValue = { [key: string]: Json };
 type Scenario = {
-  operation: 'generate' | 'edit' | 'deny' | 'deny-read' | 'deny-model' | 'cancel' | 'probe' | 'catalog-reload' | 'forged' | 'stale' | 'inflight' | 'foreign-attachment' | 'svg' | 'gif';
+  operation: 'generate' | 'edit' | 'deny' | 'deny-read' | 'deny-model' | 'cancel' | 'probe' | 'catalog-reload' | 'code-mode' | 'forged' | 'stale' | 'inflight' | 'foreign-attachment' | 'svg' | 'gif';
   requests: ObjectValue[];
   release?: () => void;
 };
@@ -25,7 +25,8 @@ const directories = arguments_.filter(argument => argument !== '--api');
 if (directories.length > 1 || directories.some(argument => argument.startsWith('--'))) throw new Error('Usage: smoke.ts [--api] [pluginDirectory]');
 const pluginDirectory = directories[0] ? resolve(directories[0]) : repository;
 const toolName = mode === 'api' ? 'openai_image' : 'chatgpt_image';
-const nativeTool = 'experimental_image_generate';
+const nativeTool = 'generate_image';
+const imageToolNames = [nativeTool, 'experimental_image_generate', 'chatgpt_image', 'openai_image'];
 const hostVersion = JSON.parse(await readFile(join(repository, 'package.json'), 'utf8')).dependencies['@opencode/plugin'];
 const imageModel = mode === 'api' ? 'gpt-image-2.6-sunburst' : 'gpt-image-2';
 const executable = process.env.OPENCODE_BIN ?? (process.platform === 'win32'
@@ -139,14 +140,20 @@ const provider = createServer((request, response) => {
     scenario.requests.push(payload);
     check(scenario.requests.length <= 2, 'Unexpected additional synthetic model request.');
     check(!JSON.stringify(payload.tools).includes(token), 'Image tool schema exposed the synthetic credential.');
-    if (scenario.operation === 'probe' || scenario.operation === 'catalog-reload') {
+    if (scenario.operation === 'code-mode' && scenario.requests.length === 1) {
+      check(array(payload.tools).some(item => object(object(item).function).name === 'execute'), 'Catalog probe was not offered Code Mode.');
+      const code = `const paths = ${JSON.stringify(imageToolNames.map(name => `tools.${name}`))}; return "image-catalog:" + paths.filter(path => search({query: path}).items.some(item => item.path === path)).join(",");`;
+      stream(response, { role: 'assistant', tool_calls: [{ index: 0, id: `call_${randomUUID()}`, type: 'function', function: { name: 'execute', arguments: JSON.stringify({ code }) } }] }, 'tool_calls');
+      return;
+    }
+    if (scenario.operation === 'probe' || scenario.operation === 'catalog-reload' || scenario.operation === 'code-mode') {
       stream(response, { role: 'assistant', content: 'Synthetic tool inventory probe completed.' }, 'stop');
       return;
     }
     const imageTools = registeredImageTools(payload);
     const hidden = scenario.operation === 'forged'
       || (['stale', 'inflight'].includes(scenario.operation) && scenario.requests.length > 1);
-    check(hidden ? imageTools.length === 0 : imageTools.length === 1 && imageTools[0] === toolName, 'Image tool visibility did not match the session toggle.');
+    check(hidden ? imageTools.length === 0 : imageTools.length === 1 && imageTools[0] === toolName, `Unexpected image tools for ${scenario.operation} request ${scenario.requests.length}: ${JSON.stringify(imageTools)}.`);
     if (scenario.requests.length === 1) {
       const tool = array(payload.tools).map(item => object(object(item).function)).find(item => item.name === toolName);
       if (scenario.operation === 'edit') {
@@ -248,7 +255,7 @@ async function absent(path: string): Promise<void> {
 }
 
 function registeredImageTools(payload: ObjectValue): Json[] {
-  return array(payload.tools ?? []).map(tool => object(object(tool).function).name ?? null).filter(name => name === 'chatgpt_image' || name === 'openai_image' || name === nativeTool).sort();
+  return array(payload.tools ?? []).map(tool => object(object(tool).function).name ?? null).filter(name => typeof name === 'string' && imageToolNames.includes(name)).sort();
 }
 
 function imageTool(messages: ObjectValue[]): ObjectValue {
@@ -286,11 +293,11 @@ async function runScenario(sessionID: string, operation: Scenario['operation']):
   return scenario;
 }
 
-async function createSession(deny?: { action: string; resource: string }, parentID?: string): Promise<string> {
+async function createSession(permission?: { action: string; resource: string; effect?: 'allow' | 'deny' }, parentID?: string): Promise<string> {
   const response = object(await api('/api/session', 'POST', {
     title: 'Synthetic image fixture', location: { directory: workspace }, model: { providerID, id: 'synthetic' },
     ...(parentID ? { parentID } : {}),
-    ...(deny ? { permissions: [{ ...deny, effect: 'deny' }] } : {}),
+    ...(permission ? { permissions: [{ effect: 'deny', ...permission }] } : {}),
   }));
   const id = object(response.data).id;
   check(typeof id === 'string' && id.startsWith('ses'), 'Private host did not create a session.');
@@ -350,6 +357,12 @@ async function waitForInventory(expected: readonly string[], registered: readonl
     check(++probes <= 30, 'Watched config reload exceeded the bounded probe count.');
     return await inventory(expected, false, sessionID) && await inventory(expected, true, sessionID, registered);
   }, 'Watched configuration did not yield the expected image tool inventory.');
+  const session = await createSession({ action: 'execute', resource: '*', effect: 'allow' });
+  const { requests } = await runScenario(session, 'code-mode');
+  check(requests.length === 2, 'Code Mode discovery did not complete exactly one tool call.');
+  check(JSON.stringify(registeredImageTools(requests[0]!)) === JSON.stringify(expected.filter(name => name !== nativeTool)), 'Unexpected direct image schema with Code Mode enabled.');
+  const result = array(requests[1]!.messages).map(object).find(message => message.role === 'tool');
+  check(result?.content === `image-catalog:${expected.includes(nativeTool) ? `tools.${nativeTool}` : ''}`, 'Code Mode search did not return the expected image catalog.');
 }
 
 async function childInventory(parentID: string, expected: readonly string[]): Promise<void> {
@@ -614,6 +627,10 @@ try {
   await waitForInventory([nativeTool]);
   check(!array(object(await api('/api/plugin')).data).map(object).some(plugin => plugin.id === 'opencode-chatgpt-image'), 'Removed production plugin remained registered.');
   check(events.length === backendEvents, 'Native tool availability probes dispatched an image request.');
+  stage = 'independent native plugin disable with production plugin absent';
+  await writeFile(configPath, JSON.stringify({ ...config, plugins: [...config.plugins, '-opencode.tool.image-generate'] }));
+  await waitForInventory([]);
+  check(events.length === backendEvents, 'Independent disable probes dispatched an image request.');
   check(backendAttempts === events.filter(event => event.operation === 'generate' || event.operation === 'edit').length, 'A backend attempt failed the synthetic request contract.');
   if (mode === 'api') check(array(object(await api('/api/credential')).data).length === 0, 'API/reload smoke unexpectedly saved credentials.');
   check(!fixtureError, 'Synthetic fixture failed.');
@@ -640,4 +657,4 @@ try {
   await rm(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
 }
 
-if (passed) console.log(`SYNTHETIC ONLY — OpenCode ${hostVersion} (${mode}): TUI companion discovered; native available before registration/removal; enabledByDefault false/omitted verified; /images emits correct public SSE status without provider requests/history changes; children use configured defaults; enabled schema is only ${toolName}; hidden/stale calls blocked; generation/edit, metadata and image continuation passed; relative and absolute read/edit denials made no backend attempts; cancellation during body read persisted as [cancelled; dispatch; ambiguous] with no retry or file; off preserves running generation; config reload resets existing sessions to defaults and catalog reload keeps native suppressed; ${mode === 'api' ? 'no saved OAuth; ' : ''}owned host and temporary state cleaned up. TUI pixels were not tested.`);
+if (passed) console.log(`SYNTHETIC ONLY — OpenCode ${hostVersion} (${mode}): TUI companion discovered; native image tool found by direct and Code Mode probes before registration and after removal; independent native disable verified; enabledByDefault false/omitted verified; /images emits correct public SSE status without provider requests/history changes; children use configured defaults; enabled schema is only ${toolName}; hidden/stale calls blocked; generation/edit, metadata and image continuation passed; relative and absolute read/edit denials made no backend attempts; cancellation during body read persisted as [cancelled; dispatch; ambiguous] with no retry or file; off preserves running generation; config reload resets existing sessions to defaults and catalog reload keeps native suppressed; ${mode === 'api' ? 'no saved OAuth; ' : ''}owned host and temporary state cleaned up. TUI pixels were not tested.`);

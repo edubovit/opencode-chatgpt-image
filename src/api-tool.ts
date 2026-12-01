@@ -43,7 +43,7 @@ export function createApiImageTool(ctx: ImageContext, lifetime: AbortSignal, con
   }]))
   return {
     name: "openai_image",
-    description: defaultAdvice + "Generate or edit images using the paid OpenAI Images API, not ChatGPT subscription allowance. Only generate when the user requests an image. Caller parameters override configured defaults. Returns all images as new local files and attachments. Outputs must stay inside the session directory. References may be session attachment handles, public HTTPS URLs or local files; external local files are enabled by default, subject to file permissions and allowExternalReferences configuration. Supports up to 16 reference images, masks or markup, and PNG/JPEG/WebP outputs. GPT Image 2.6 also supports generation-only SVG (n=1) and animated GIF, without references. Use complexity low for focused edits; medium/high for complex scenes. For GIF, describe motion and looping and prefer size:auto to avoid inheriting 4K frame size. For n>1, output_path is the first file; others add -2, -3, etc. Existing files are never overwritten. No automatic retries or subscription fallback. Streaming previews are not supported. " + referenceAdvice,
+    description: defaultAdvice + "Generate or edit images using the paid OpenAI Images API, not ChatGPT subscription allowance. Only generate when the user requests an image. Caller parameters override configured defaults. Returns all images as new local files and attachments. Relative paths use the server-local Location directory; outputs must stay inside it. Workspace connectors are not supported. References may be session attachment handles, public HTTPS URLs or local files; external local files are enabled by default, subject to file permissions and allowExternalReferences configuration. Supports up to 16 reference images, masks or markup, and PNG/JPEG/WebP outputs. GPT Image 2.6 also supports generation-only SVG (n=1) and animated GIF, without references. Use complexity low for focused edits; medium/high for complex scenes. For GIF, describe motion and looping and prefer size:auto to avoid inheriting 4K frame size. For n>1, output_path is the first file; others add -2, -3, etc. Existing files are never overwritten. No automatic retries or subscription fallback. Streaming previews are not supported. " + referenceAdvice,
     input: {
       type: "object",
       properties: {
@@ -69,7 +69,7 @@ export function createApiImageTool(ctx: ImageContext, lifetime: AbortSignal, con
       const saved: string[] = []
       let submitted = false
       try {
-        const session = await waitFor(signal, () => ctx.session.get({ sessionID: call.sessionID }))
+        const session = await waitFor(signal, () => ctx.session.get({ sessionID: call.sessionID }, { signal }))
         const directory = session.location.directory
         const worktree = sessionWorktree(ctx.location, session)
         const root = await realpath(directory)
@@ -91,7 +91,7 @@ export function createApiImageTool(ctx: ImageContext, lifetime: AbortSignal, con
         const overlays: { mask?: ImageUpload; markup?: ImageUpload } = {}
         let uploadBytes = 0
         let attachments: ReturnType<ImageContext["session"]["context"]> | undefined
-        const loadAttachments = () => attachments ??= ctx.session.context({ sessionID: call.sessionID })
+        const loadAttachments = () => attachments ??= ctx.session.context({ sessionID: call.sessionID }, { signal })
         const upload = async (reference: Reference, limit: number) => {
           const image = await readReference(reference, signal, limit, assert, loadAttachments)
           uploadBytes += image.bytes.length
@@ -106,12 +106,12 @@ export function createApiImageTool(ctx: ImageContext, lifetime: AbortSignal, con
           overlays[kind] = image
         }
         const checkLocation = async () => {
-          const current = await waitFor(signal, () => ctx.session.get({ sessionID: call.sessionID }))
+          const current = await waitFor(signal, () => ctx.session.get({ sessionID: call.sessionID }, { signal }))
           if (current.location.directory !== directory || current.projectID !== session.projectID) throw new Error("The session moved. No further output will be written; do not automatically retry.")
           signal.throwIfAborted()
         }
-        await checkLocation()
         await waitFor(signal, () => call.progress({ status: "generating", output_paths: outputs }))
+        await checkLocation()
         submitted = true
         const results = await generateApiImages({ ...parameters, prompt: input.prompt }, images, overlays, config.apiKey, signal, fetcher)
         for (const [i, image] of results.entries()) {

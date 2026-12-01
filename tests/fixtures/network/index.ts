@@ -106,7 +106,7 @@ export default Plugin.define({
       await notify({
         operation: 'catalog-reload',
         imageModelAvailable: models.data.some(model => model.providerID === 'image-smoke-fixture' && model.id === 'synthetic-image' && model.type === 'image'),
-        tools: tools.map(tool => tool.id).filter(name => ['experimental_image_generate', 'chatgpt_image', 'openai_image'].includes(name)).sort(),
+        tools: tools.map(tool => tool.id).filter(name => ['generate_image', 'experimental_image_generate', 'chatgpt_image', 'openai_image'].includes(name)).sort(),
       });
     });
     await ctx.session.hook('title', event => { event.result = 'Synthetic image smoke'; });

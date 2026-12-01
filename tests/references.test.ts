@@ -232,11 +232,21 @@ test("public address classification rejects private, reserved, multicast and tra
   }
 });
 
-test("webfetch denial preserves the exact permission rejection before DNS and requests", async t => {
+test("initial webfetch checks the full URL but offers only wildcard-free, query-free URLs to save", async t => {
   const net = network(t);
-  const reference = await prepareReference("unused", "https://example.com/image.png", false);
   const denied = new Error("denied");
-  await assert.rejects(readReference(reference, signal(), limit, async () => { throw denied; }), error => error === denied);
+  for (const [path, safe] of [
+    ["/image[1].png", true], ["/image.png?signature=secret", false], ["/image.png?", false], ["/images/*/preview.png", false],
+  ] as const) {
+    const url = `https://example.com${path}`;
+    const reference = await prepareReference("unused", `${url}#ignored`, false);
+    await assert.rejects(readReference(reference, signal(), limit, async (action, resources, save) => {
+      assert.equal(action, "webfetch");
+      assert.deepEqual(resources, [url]);
+      assert.deepEqual(save, safe ? [url] : []);
+      throw denied;
+    }), error => error === denied);
+  }
   assert.deepEqual(net.events, []);
 });
 
@@ -329,17 +339,24 @@ test("a redirect loop is capped at five redirects", async t => {
   assert.equal(net.requests.length, 6);
 });
 
-test("denied redirect permission preserves the exact rejection without redirected DNS or network", async t => {
-  const net = network(t, [{ status: 302, headers: { location: "https://cdn.example.com/image.png?token=secret" } }]);
-  const reference = await prepareReference("unused", "https://example.com/start", false);
-  let permissions = 0;
+test("redirects recompute webfetch save patterns and preserve denial before redirected DNS or network", async t => {
+  const start = "https://example.com/start?token=secret";
+  const literal = "https://cdn.example.com/image.png";
+  const wildcard = "https://cdn.example.com/*/image.png";
+  const signed = "https://cdn.example.com/image.png?token=new-secret";
+  const net = network(t, [literal, "/*/image.png", signed].map(location => ({ status: 302, headers: { location } })));
+  const reference = await prepareReference("unused", start, false);
+  const permissions: unknown[] = [];
   const denied = new Error("permission denied");
-  await assert.rejects(readReference(reference, signal(), limit, async () => {
-    if (++permissions > 1) throw denied;
+  await assert.rejects(readReference(reference, signal(), limit, async (action, resources, save) => {
+    permissions.push([action, resources, save]);
+    if (resources.includes(signed)) throw denied;
   }), error => error === denied);
-  assert.equal(permissions, 2);
-  assert.equal(net.lookup.mock.callCount(), 1);
-  assert.equal(net.requests.length, 1);
+  assert.deepEqual(permissions, [
+    ["webfetch", [start], []], ["webfetch", [literal], [literal]], ["webfetch", [wildcard], []], ["webfetch", [signed], []],
+  ]);
+  assert.equal(net.lookup.mock.callCount(), 3);
+  assert.deepEqual(net.requests.map(({ url }) => url.href), [start, literal, wildcard]);
 });
 
 test("download rejects excessive declared or streamed size, unsupported bytes, encoding, and unsuccessful responses", async t => {

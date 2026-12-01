@@ -42,7 +42,7 @@ export function subscribeImageToggle(context: Plugin.Context): () => void {
     const route = context.ui.router.current()
     if (route.type !== "session" || route.sessionID !== event.data.sessionID) return
     const session = context.data.session.get(route.sessionID)
-    if (session && session.location.directory !== event.location.directory) return
+    if (session?.location.directory !== event.location.directory) return
     const status = event.data
     context.ui.toast.show({
       title: "Images",

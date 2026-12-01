@@ -55,6 +55,7 @@ async function fixture(enabledByDefault?: boolean) {
   const execute = (id: string) => tool.execute({ output_path: "out.png" }, {
     sessionID: session(id), agent: "build" as ToolContext["agent"], messageID: "msg_fake" as ToolContext["messageID"],
     id: "call_fake" as ToolContext["id"], signal: new AbortController().signal, async progress() {},
+    tool: { call() { throw new Error("Unexpected nested tool call") } },
   })
   return { hooks, notices, commands, lifetime, original, tool, command, visible, execute,
     executor(next: Info["execute"]) { executor = next }, get executed() { return executed } }
