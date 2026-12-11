@@ -1,9 +1,10 @@
 import assert from "node:assert/strict"
 import { test } from "node:test"
+import { Media, Message } from "@opencode/ai/effect"
 import type { Context } from "@opencode/plugin/promise/plugin"
 import type { CommandDefinition } from "@opencode/plugin/promise/command"
 import type { SessionHooks, SessionContext } from "@opencode/plugin/promise/session"
-import type { Info, ToolContext, ToolEditor } from "@opencode/plugin/promise/tool"
+import type { Info, ToolContext, ToolEditor, ToolHooks } from "@opencode/plugin/promise/tool"
 import plugin from "../index.ts"
 
 const key = "synthetic-api-key-never-live"
@@ -18,6 +19,7 @@ function fixture(options: Context["options"]) {
   const commands = new Map<string, CommandDefinition>()
   const hooks = new Set<keyof SessionHooks>()
   const handlers = new Map<string, ((event: SessionContext) => Promise<void> | void)[]>()
+  let beforeExecute: ((event: ToolHooks["execute.before"]) => Promise<void> | void) | undefined
   let contextReads = 0
   let loadContext: Context["session"]["context"] = async () => []
   let registrations = 0
@@ -56,6 +58,11 @@ function fixture(options: Context["options"]) {
       },
     },
     tool: {
+      async hook(name: string, handler: typeof beforeExecute) {
+        assert.equal(name, "execute.before")
+        beforeExecute = handler
+        return { async dispose() { beforeExecute = undefined } }
+      },
       async transform(callback: Parameters<Context["tool"]["transform"]>[0]) {
         registrations++
         transforms.add(callback)
@@ -71,14 +78,42 @@ function fixture(options: Context["options"]) {
       return unused()
     },
   }) as unknown as Context
+  const request = async (sessionID: string, hook: string, messages: SessionContext["messages"] = [], available = [...catalog.keys()], input?: Record<string, unknown>) => {
+    const event: SessionContext = {
+      sessionID: sessionID as SessionContext["sessionID"], agent: "build" as SessionContext["agent"],
+      model: { providerID: "fake", id: "fake" } as SessionContext["model"], system: [], messages, options: {},
+      tools: Object.fromEntries(available.map(name => {
+        const tool = catalog.get(name)!
+        return [name, { description: tool.description, input: input ?? structuredClone(tool.input) as Record<string, unknown> }]
+      })),
+    }
+    for (const handler of handlers.get(hook) ?? []) await handler(event)
+    assert.deepEqual(event.system, [])
+    return event
+  }
   return {
     ctx, catalog, commands, hooks, operations, reload,
-    handlers, loadContext(next: typeof loadContext) { loadContext = next }, get contextReads() { return contextReads },
+    request, loadContext(next: typeof loadContext) { loadContext = next }, get contextReads() { return contextReads },
+    async before(tool: string, codemode: boolean) {
+      assert.ok(beforeExecute)
+      await beforeExecute({ tool, codemode, input: {} } as ToolHooks["execute.before"])
+    },
     disposeScope() { transforms.clear(); commands.clear(); hooks.clear(); reload() },
     get tools() { return [...catalog.values()].filter(tool => !original.some(item => item.name === tool.name)) },
     get registrations() { return registrations },
   }
 }
+
+test("an earlier request hook's restricted schema is not widened or populated with attachments", async () => {
+  const f = fixture({ defaultMode: "api", apiKey: key })
+  const cleanup = await plugin.setup(f.ctx)
+  const restricted = { type: "object", properties: { n: { type: "integer", maximum: 1 } }, additionalProperties: false }
+  const message = Message.make({ id: "msg_photo", role: "user", content: [{ type: "media", media: Media.base64("AAAA", "image/png") }] })
+  const event = await f.request("ses_a", "context", [message], ["openai_image"], restricted)
+  assert.equal(event.tools.openai_image!.input, restricted)
+  assert.equal(f.contextReads, 0)
+  await cleanup?.()
+})
 
 test("only the active route receives a session attachment manifest, without restoring a removed schema", async () => {
   const f = fixture({ defaultMode: "off", apiKey: key })
@@ -88,17 +123,19 @@ test("only the active route receives a session attachment manifest, without rest
     return [{ id: `msg_${sessionID}`, type: "user", time: { created: 0 }, text: "private text", files: [{ mime: "image/png", data: "private bytes", source: { type: "inline" }, name: "private name" }] }]
   })
   const request = async (sessionID: string, hook: string, available = f.tools.map(tool => tool.name)) => {
-    const event: SessionContext = {
-      sessionID: sessionID as SessionContext["sessionID"], agent: "build" as SessionContext["agent"],
-      model: { providerID: "fake", id: "fake" } as SessionContext["model"], system: [], messages: [], options: {},
-      tools: Object.fromEntries(available.map(name => [name, { description: f.catalog.get(name)!.description, input: { type: "object" } }])),
-    }
-    for (const handler of f.handlers.get(hook) ?? []) await handler(event)
-    assert.deepEqual(event.messages, [])
-    assert.deepEqual(event.system, [])
+    const messages = [Message.make({ id: `msg_${sessionID}`, role: "user", content: [
+      { type: "media", media: Media.base64("private bytes", "image/png") },
+    ] })]
+    const event = await f.request(sessionID, hook, messages, available)
+    assert.deepEqual(event.messages, messages)
     const visible = Object.keys(event.tools)
     assert.ok(visible.length <= 1, "Never expose both billing routes")
-    return visible.length ? event.tools[visible[0]!]!.description : ""
+    if (!visible.length) return ""
+    const definition = event.tools[visible[0]!]!
+    assert.ok(definition.description.length <= 2048)
+    assert.equal(definition.input.additionalProperties, false)
+    const properties = definition.input.properties as { reference_images: { description: string } }
+    return properties.reference_images.description
   }
   const select = (sessionID: string, text: string) => f.commands.get("images")!.execute({ sessionID: sessionID as ToolContext["sessionID"], prompt: { text }, delivery: "queue" })
   assert.equal(await request("ses_a", "context"), "")
@@ -107,15 +144,18 @@ test("only the active route receives a session attachment manifest, without rest
     await select("ses_a", mode)
     for (const hook of ["context", "generate"]) {
       const description = await request("ses_a", hook)
-      assert.ok(description.startsWith(f.catalog.get(toolName)!.description))
+      assert.ok(f.catalog.get(toolName)!.description.includes("reference_images"))
       assert.match(description, /attachment:msg_ses_a:1/)
       for (const secret of [key, "private text", "private bytes", "private name"]) assert.equal(description.includes(secret), false)
       assert.equal(await request("ses_b", hook), "")
     }
   }
   const reads = f.contextReads
-  assert.equal(await request("ses_a", "compaction"), f.catalog.get("chatgpt_image")!.description)
+  assert.doesNotMatch(await request("ses_a", "compaction"), /attachment:msg_/)
   assert.equal(await request("ses_b", "compaction"), "")
+  const noMedia = await f.request("ses_a", "context", [Message.user("No files")])
+  assert.ok(noMedia.tools.chatgpt_image)
+  assert.doesNotMatch(JSON.stringify(noMedia.tools), /attachment:msg_/)
   assert.equal(await request("ses_a", "context", ["openai_image"]), "")
   assert.equal(await request("ses_a", "generate", []), "")
   assert.equal(f.contextReads, reads)
@@ -150,7 +190,10 @@ for (const options of [{}, { defaultMode: "off" }, { defaultMode: "chatgpt" }, {
     assert.deepEqual([...f.commands.keys()], ["images"])
     assert.deepEqual([...f.hooks].sort(), ["compaction", "context", "generate"])
     assert.equal(JSON.stringify(f.tools).includes(key), false)
-    const schema = f.tools[0]!.input as { properties: Record<string, { maxItems?: number }>; required: string[] }
+    if (options.defaultMode === "off") {
+      await f.commands.get("images")!.execute({ sessionID: "ses_a" as ToolContext["sessionID"], prompt: { text: "chatgpt" }, delivery: "queue" })
+    }
+    const schema = (await f.request("ses_a", "context")).tools.chatgpt_image!.input as { properties: Record<string, { maxItems?: number }>; required: string[] }
     assert.equal(schema.properties.reference_images?.maxItems, 5)
     assert.equal(Object.hasOwn(schema.properties, "model"), false)
     assert.equal(Object.hasOwn(schema.properties, "allowExternalReferences"), false)
@@ -171,7 +214,8 @@ test("a configured key registers both directly gated tools without accessing OAu
   assert.deepEqual([...f.commands.keys()], ["images"])
   assert.deepEqual([...f.hooks].sort(), ["compaction", "context", "generate"])
   assert.equal(JSON.stringify(f.tools).includes(key), false)
-  const schema = f.catalog.get("openai_image")!.input as { properties: Record<string, unknown>; additionalProperties: boolean; required: string[] }
+  await f.commands.get("images")!.execute({ sessionID: "ses_a" as ToolContext["sessionID"], prompt: { text: "api" }, delivery: "queue" })
+  const schema = (await f.request("ses_a", "context")).tools.openai_image!.input as { properties: Record<string, unknown>; additionalProperties: boolean; required: string[] }
   assert.equal(schema.additionalProperties, false)
   assert.deepEqual(schema.required, ["prompt", "output_path"])
   for (const field of ["mode", "defaultMode", "apiKey", "endpoint", "baseURL", "stream", "allowExternalReferences", "enabledByDefault", "preset"]) assert.equal(Object.hasOwn(schema.properties, field), false)
@@ -217,10 +261,30 @@ for (const options of [
     assert.equal(f.catalog.has("unrelated_tool"), true)
     assert.deepEqual(f.tools, [])
     assert.equal(f.commands.size, 0)
-    assert.equal(f.hooks.size, 0)
+    assert.deepEqual([...f.hooks].sort(), ["compaction", "context", "generate"])
     assert.equal(warnings.mock.callCount(), 1)
     assert.match(String(warnings.mock.calls[0]?.arguments[0]), /Invalid configuration; image tools disabled\. Check defaultMode/)
     assert.equal(JSON.stringify(warnings.mock.calls[0]?.arguments).includes(key), false)
+  })
+}
+
+for (const options of [{}, { defaultMode: "api" }]) {
+  test(`native calls captured before activation are blocked even on invalid configuration: ${JSON.stringify(options)}`, async t => {
+    t.mock.method(console, "warn", () => {})
+    const f = fixture(options)
+    const cleanup = await plugin.setup(f.ctx)
+    for (const tool of [native, legacy]) {
+      for (const codemode of [true, false]) await assert.rejects(f.before(tool, codemode), /Native image generation is disabled/)
+    }
+    await f.before("unrelated_tool", false)
+    const stale = Message.make({ role: "system", content: "Keep", tools: {
+      add: [native, legacy, "chatgpt_image", "openai_image", "lookup"].map(name => ({ name, description: name, inputSchema: {} })),
+    } })
+    const event = await f.request("ses_a", "context", [stale])
+    const [message] = event.messages
+    assert.ok(message?.role === "system")
+    assert.deepEqual(message.tools?.add.map(tool => tool.name), ["lookup"])
+    await cleanup?.()
   })
 }
 

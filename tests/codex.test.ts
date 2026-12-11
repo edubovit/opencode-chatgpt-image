@@ -147,19 +147,32 @@ for (const encoded of ['!!!!', 'AA', 'A===', 'AAAA\n', 'AA-A', 'AB==', 'AAB=', '
   });
 }
 
-test('rejects non-PNG, truncated PNG, missing image data and invalid dimensions', async () => {
+for (const type of ['IHDR', 'IDAT', 'IEND']) {
+  test(`rejects a PNG with a high bit set in the ${type} marker`, async () => {
+    const bytes = Buffer.from(PNG);
+    const offset = bytes.indexOf(Buffer.from(type));
+    assert.ok(offset >= 0);
+    bytes[offset] = bytes[offset]! | 0x80;
+    await assert.rejects(call(async () => imageResponse(bytes)), safeError(/invalid or truncated PNG/));
+  });
+}
+
+test('rejects non-PNG, truncated PNG, missing image data and invalid PNG headers', async () => {
   const zeroWidth = Buffer.from(PNG);
   zeroWidth.writeUInt32BE(0, 16);
   const oversizedHeight = Buffer.from(PNG);
   oversizedHeight.writeUInt32BE(0xffffffff, 20);
   const badHeader = Buffer.from(PNG);
   badHeader.writeUInt32BE(12, 8);
+  const badDepth = Buffer.from(PNG);
+  badDepth[24] = 4;
+  const duplicateHeader = Buffer.concat([PNG.subarray(0, 33), PNG.subarray(8)]);
   const truncatedChunk = Buffer.from(PNG);
   truncatedChunk.writeUInt32BE(0xffffffff, 33);
   const samples = [
     Buffer.from('not a PNG'), PNG.subarray(0, 8), PNG.subarray(0, 24), PNG.subarray(0, 33),
     PNG.subarray(0, -1), Buffer.concat([PNG.subarray(0, 33), PNG.subarray(-12)]),
-    Buffer.concat([PNG, Buffer.from([0])]), zeroWidth, oversizedHeight, badHeader, truncatedChunk,
+    Buffer.concat([PNG, Buffer.from([0])]), zeroWidth, oversizedHeight, badHeader, badDepth, duplicateHeader, truncatedChunk,
   ];
   for (const bytes of samples) {
     await assert.rejects(call(async () => imageResponse(bytes)), safeError(/invalid or truncated PNG/));

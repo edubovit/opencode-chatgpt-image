@@ -1,6 +1,7 @@
 import assert from "node:assert/strict"
 import { test } from "node:test"
-import { attachmentManifest, parseAttachment, readAttachment, referenceAdvice, type AttachmentMessages } from "../src/attachments.ts"
+import { Media, Message } from "@opencode/ai/effect"
+import { attachmentManifest, parseAttachment, readAttachment, referenceAdvice, requestImages, type AttachmentMessages } from "../src/attachments.ts"
 import { prepareReference, readReference } from "../src/references.ts"
 
 const png = Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+ip1sAAAAASUVORK5CYII=", "base64")
@@ -9,6 +10,7 @@ const user: Extract<AttachmentMessages[number], { type: "user" }> = { id: "msg_p
 const messages: AttachmentMessages = [user]
 const handle = "attachment:msg_photo:2"
 const reference = parseAttachment(handle)!
+const media = (data: string, mime = "image/png") => ({ type: "media" as const, media: Media.base64(data, mime) })
 
 test("attachment handles use exact message and file slot, not unstable image labels", () => {
   assert.deepEqual(reference, { kind: "attachment", handle, messageID: "msg_photo", index: 1 })
@@ -19,7 +21,8 @@ test("attachment handles use exact message and file slot, not unstable image lab
 
 test("manifest contains bounded handles and message-local image numbers, never bytes/names/prompts", () => {
   const many: AttachmentMessages = Array.from({ length: 40 }, (_, i) => ({ ...messages[0]!, id: `msg_${i}` }))
-  const manifest = attachmentManifest(many)
+  const images = requestImages(many.map(({ id }) => Message.make({ id, role: "user", content: [media(file.data), media(file.data)] })))
+  const manifest = attachmentManifest(many, images)
   assert.equal((manifest.match(/"handle":/g) ?? []).length, 32)
   for (const secret of [file.data, file.name, "private prompt"]) assert.equal(manifest.includes(secret), false)
   assert.match(manifest, /only newest 32/)
@@ -30,8 +33,33 @@ test("manifest contains bounded handles and message-local image numbers, never b
 
 test("non-image and unsupported slots do not renumber attachment handles", () => {
   const mixed: AttachmentMessages = [{ ...user, files: [{ ...file, mime: "text/plain" }, { ...file, mime: "image/gif" }, file] }]
-  assert.match(attachmentManifest(mixed), /"handle":"attachment:msg_photo:3","image":2/)
+  const images = requestImages([Message.make({ id: user.id, role: "user", content: [media(file.data, "image/gif"), media(file.data)] })])
+  assert.match(attachmentManifest(mixed, images), /"handle":"attachment:msg_photo:3","image":2/)
   assert.throws(() => readAttachment(parseAttachment("attachment:msg_photo:2")!, mixed, 1000), /PNG/)
+})
+
+test("byte-backed inline media matches the stored base64 without reading a remote asset", () => {
+  const images = requestImages([Message.make({ id: user.id, role: "user", content: [
+    { type: "media", media: Media.from({ type: "url", mediaType: "image/png", url: "https://example.invalid/photo.png" }) },
+    { type: "media", media: Media.bytes(png, "image/png") },
+  ] })])
+  assert.equal(images.length, 1)
+  assert.match(attachmentManifest(messages, images), /"handle":"attachment:msg_photo:1","image":2/)
+})
+
+test("discovery matches the request's surviving bytes to their stored message and slot after deduplication or redaction", () => {
+  const stored: AttachmentMessages = [
+    { ...user, files: [file, file, { ...file, data: "other" }, { ...file, data: "removed" }] },
+    { ...user, id: "msg_hidden" },
+  ]
+  const images = requestImages([
+    Message.make({ role: "user", id: user.id, content: [media(file.data), media("other"), media("replacement")] }),
+    Message.make({ role: "user", id: "msg_inserted", content: [media(file.data)] }),
+  ])
+  const manifest = attachmentManifest(stored, images)
+  assert.match(manifest, /"handle":"attachment:msg_photo:1","image":1/)
+  assert.match(manifest, /"handle":"attachment:msg_photo:3","image":2/)
+  assert.doesNotMatch(manifest, /msg_photo:[24]|msg_hidden|msg_inserted|replacement|removed/)
 })
 
 test("missing, other-session, removed and out-of-range references fail without substitutes", () => {

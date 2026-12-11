@@ -84,7 +84,8 @@ test("chronological tool declarations cannot re-advertise a hidden or denied ima
         filter(event)
         const message = event.messages[0]!
         assert.ok(message.role === "system")
-        assert.deepEqual(message.tools?.add.map(tool => tool.name), ["read", ...(permitted ? expected(mode) : [])])
+        assert.deepEqual(message.tools?.add.map(tool => tool.name), ["read"])
+        assert.deepEqual(Object.keys(event.tools), permitted ? expected(mode) : [])
         assert.equal(message.content, original.content)
         assert.equal(message.metadata, original.metadata)
         assert.deepEqual(message.tools?.remove, ["unrelated"])

@@ -3,7 +3,7 @@ import { basename, extname } from "node:path"
 import type { Info } from "@opencode/plugin/promise/tool"
 import { apiParameterProperties, clearableApiParameters, resolveApiParameters, type ApiDefaults } from "./config.ts"
 import { generateApiImages, type ImageUpload } from "./openai.ts"
-import { resolveOutputPath, writeImage } from "./files.ts"
+import { reserveOutputs, resolveOutputPath, writeImage } from "./files.ts"
 import { fileResources, fileSave, prepareReference, readReference, type Reference } from "./references.ts"
 import { sessionWorktree, waitFor, type ImageContext } from "./tool.ts"
 import { ImageRequestError } from "./image-response.ts"
@@ -31,8 +31,8 @@ function parseInput(value: unknown) {
   }
 }
 
-export function createApiImageTool(ctx: ImageContext, lifetime: AbortSignal, config: ApiConfig, timeoutMs = 300_000, fetcher: typeof fetch = fetch): Info {
-  const defaultAdvice = "DEFAULTS: omitted arguments inherit configured values; omission does not unset them. Any nonempty reference_images selects EDITING, even when creating a new picture using identity/style references. For EVERY reference-image call, pass moderation:null to clear any generation-only default. Clear other incompatible optional defaults with null: output_compression when switching to PNG/SVG/GIF; frame_count and frame_duration_ms outside GIF; svg_model outside SVG; input_fidelity outside supported edits; complexity on older models. Required controls (model, size, quality, output_format, n) need explicit compatible values, not null. Resolve these combinations before starting a batch. "
+export function createApiImageTool(ctx: ImageContext, lifetime: AbortSignal, config: ApiConfig, timeoutMs = 300_000, fetcher: typeof fetch = fetch): Info<Record<string, unknown>> {
+  const defaultAdvice = "DEFAULTS: omission inherits configured values. Nonempty reference_images (even identity/style references) selects editing: pass moderation:null. Clear incompatible defaults with null: output_compression outside JPEG/WebP, frame_count and frame_duration_ms outside GIF, svg_model outside SVG, input_fidelity outside supported edits, complexity on older models. Override model, size, quality, output_format and n with compatible values, never null. Check before batching. "
   const properties = Object.fromEntries(Object.entries(apiParameterProperties).map(([key, schema]) => [key, {
     ...(clearableApiParameters.includes(key) ? {
       anyOf: [schema, { type: "null" as const }], description: `${schema.description} Pass null to clear a configured default.`,
@@ -43,7 +43,7 @@ export function createApiImageTool(ctx: ImageContext, lifetime: AbortSignal, con
   }]))
   return {
     name: "openai_image",
-    description: defaultAdvice + "Generate or edit images using the paid OpenAI Images API, not ChatGPT subscription allowance. Only generate when the user requests an image. Caller parameters override configured defaults. Returns all images as new local files and attachments. Relative paths use the server-local Location directory; outputs must stay inside it. Workspace connectors are not supported. References may be session attachment handles, public HTTPS URLs or local files; external local files are enabled by default, subject to file permissions and allowExternalReferences configuration. Supports up to 16 reference images, masks or markup, and PNG/JPEG/WebP outputs. GPT Image 2.6 also supports generation-only SVG (n=1) and animated GIF, without references. Use complexity low for focused edits; medium/high for complex scenes. For GIF, describe motion and looping and prefer size:auto to avoid inheriting 4K frame size. For n>1, output_path is the first file; others add -2, -3, etc. Existing files are never overwritten. No automatic retries or subscription fallback. Streaming previews are not supported. " + referenceAdvice,
+    description: defaultAdvice + "Generate or edit only when the user requests an image. Billed to the OpenAI API; no subscription fallback or automatic retries. Relative paths use the server-local Location directory, not cd or a paired machine. Workspace connectors are unsupported. Save new files inside the Location; n>1 adds -2, -3, etc. after the first output. Returns all images as attachments. PNG/JPEG/WebP support edits; SVG and animated GIF require 2.6 with no references. Prefer size:auto for GIF, complexity:low for focused edits. " + referenceAdvice,
     input: {
       type: "object",
       properties: {
@@ -67,6 +67,7 @@ export function createApiImageTool(ctx: ImageContext, lifetime: AbortSignal, con
       timer.unref()
       const signal = AbortSignal.any([call.signal, lifetime, deadline.signal])
       const saved: string[] = []
+      let releaseOutputs: (() => void) | undefined
       let submitted = false
       try {
         const session = await waitFor(signal, () => ctx.session.get({ sessionID: call.sessionID }, { signal }))
@@ -111,6 +112,7 @@ export function createApiImageTool(ctx: ImageContext, lifetime: AbortSignal, con
           signal.throwIfAborted()
         }
         await waitFor(signal, () => call.progress({ status: "generating", output_paths: outputs }))
+        releaseOutputs = await reserveOutputs(directory, paths, outputs, format)
         await checkLocation()
         submitted = true
         const results = await generateApiImages({ ...parameters, prompt: input.prompt }, images, overlays, config.apiKey, signal, fetcher)
@@ -134,6 +136,7 @@ export function createApiImageTool(ctx: ImageContext, lifetime: AbortSignal, con
         if (saved.length) throw new Error(`Could not save all generated images. Do not automatically retry.${partial}`)
         throw error
       } finally {
+        releaseOutputs?.()
         clearTimeout(timer)
       }
     },

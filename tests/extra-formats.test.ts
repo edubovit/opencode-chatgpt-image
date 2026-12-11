@@ -54,6 +54,15 @@ test("SVG accepts static vectors and rejects active, malformed and external cont
   assert.equal(validSvg(Buffer.from('<svg xmlns="http://www.w3.org/2000/svg">' + '<g>'.repeat(130) + '</g>'.repeat(130) + '</svg>')), false)
 })
 
+test("GIF signatures reject high-bit corruption", async () => {
+  const corrupted = Buffer.from(gif)
+  corrupted[0] = corrupted[0]! | 0x80
+  assert.equal(validGif(corrupted), false)
+  const { parameters } = resolveApiParameters(defaults, { output_format: "gif" }, false)
+  await assert.rejects(generateApiImages(parameters, [], {}, "synthetic", new AbortController().signal, async () =>
+    Response.json({ data: [{ b64_json: corrupted.toString("base64") }] })), /does not match the requested output format/)
+})
+
 test("GIF checks complete frames, bounds, sub-blocks and trailer", () => {
   assert.equal(validGif(gif), true)
   for (const bytes of [gif.subarray(0, -1), gif.subarray(0, 20), Buffer.concat([gif, Buffer.from([0])]), svg]) assert.equal(validGif(bytes), false)

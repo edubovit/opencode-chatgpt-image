@@ -4,7 +4,7 @@ import type { Plugin } from "@opencode/plugin"
 import type { Info } from "@opencode/plugin/promise/tool"
 import { prepareCodexAuth, type Connections } from "./auth.ts"
 import { generateImage } from "./codex.ts"
-import { resolveOutputPath, writeImage } from "./files.ts"
+import { reserveOutputs, resolveOutputPath, writeImage } from "./files.ts"
 import { fileResources, fileSave, prepareReference, readReference } from "./references.ts"
 import { ImageRequestError } from "./image-response.ts"
 import { referenceAdvice } from "./attachments.ts"
@@ -63,11 +63,11 @@ function parseInput(value: unknown): ImageInput {
     throw new Error("prompt must contain 1–32000 characters.")
   }
   if (typeof input.output_path !== "string" || !input.output_path.trim()) throw new Error("output_path is required.")
-  const references = input.reference_images ?? []
+  const references = input.reference_images === undefined ? [] : input.reference_images
   if (!Array.isArray(references) || references.length > 5 || references.some(path => typeof path !== "string" || !path.trim())) {
     throw new Error("reference_images must contain at most five nonempty attachment handles, paths or HTTPS URLs.")
   }
-  const background = input.background ?? "opaque"
+  const background = input.background === undefined ? "opaque" : input.background
   if (background !== "opaque" && background !== "transparent") throw new Error("background must be opaque or transparent.")
   return { prompt: input.prompt, output_path: input.output_path, reference_images: references, background }
 }
@@ -78,16 +78,16 @@ export function createImageTool(
   timeoutMs = 300_000,
   fetcher: typeof fetch = fetch,
   allowExternalReferences = true,
-): Info {
+): Info<Record<string, unknown>> {
   return {
     name: "chatgpt_image",
-    description: "Generate or edit one PNG using the active OpenAI Codex subscription login. Only generate when the user requests an image. Consumes Codex allowance. Optional reference_images uploads up to five PNG/JPEG/WebP session attachments, files or public HTTPS images (10 MiB each). External local references are enabled by default, subject to file permissions and allowExternalReferences configuration. Relative paths use the server-local Location directory; output_path must be a new .png inside it. Workspace connectors are not supported. Describe dimensions/style in the prompt; exact model, quality and size are backend-controlled and unverified. No API-key fallback. Do not automatically retry failures: the backend may already have consumed quota. " + referenceAdvice,
+    description: "Generate or edit one PNG only when the user requests an image. Uses the active Codex login and ChatGPT allowance; no API-key fallback or automatic retries. Describe size and style in the prompt; model, quality and dimensions are backend-controlled. Relative paths use the server-local Location directory, not cd or a paired machine. Workspace connectors are unsupported. Save a new .png inside the Location. " + referenceAdvice,
     input: {
       type: "object",
       properties: {
         prompt: { type: "string", minLength: 1, maxLength: 32_000, description: "Image description or editing instructions. Include the desired aspect ratio here." },
         output_path: { type: "string", minLength: 1, description: "New .png path inside the server-local Location directory, for example output/hero.png. Existing files are never overwritten." },
-        reference_images: { type: "array", maxItems: 5, items: { type: "string", minLength: 1 }, description: "Exact attachment: handles from Available session images, local paths, or public HTTPS URLs. Upload order defines image 1, image 2, etc. in the editing prompt. External local paths require allowExternalReferences." },
+        reference_images: { type: "array", maxItems: 5, items: { type: "string", minLength: 1 }, description: "Up to five PNG/JPEG/WebP images (10 MiB each). Use exact attachment: handles, local paths or public HTTPS URLs. External local paths require allowExternalReferences and file approval." },
         background: { type: "string", enum: ["opaque", "transparent"], description: "Requested background, default opaque." },
       },
       required: ["prompt", "output_path"],
@@ -100,6 +100,7 @@ export function createImageTool(
       const timer = setTimeout(() => deadline.abort(), timeoutMs)
       timer.unref()
       const signal = AbortSignal.any([call.signal, lifetime, deadline.signal])
+      let releaseOutputs: (() => void) | undefined
       let submitted = false
       try {
         signal.throwIfAborted()
@@ -128,7 +129,7 @@ export function createImageTool(
           const image = await readReference(reference, signal, 10 * 1024 * 1024, assert, loadAttachments)
           images.push(`data:${image.mime};base64,${image.bytes.toString("base64")}`)
         }
-        const confirmAuth = await waitFor(signal, () => prepareCodexAuth(ctx.integration.connection))
+        const confirmAuth = await waitFor(signal, () => prepareCodexAuth(ctx.integration.connection, signal))
         signal.throwIfAborted()
         const checkLocation = async () => {
           signal.throwIfAborted()
@@ -139,6 +140,8 @@ export function createImageTool(
           signal.throwIfAborted()
         }
         await waitFor(signal, () => call.progress({ status: "generating", output_path: output }))
+        releaseOutputs = await reserveOutputs(directory, [input.output_path], [output])
+        await checkLocation()
         const auth = await waitFor(signal, confirmAuth)
         await checkLocation()
         submitted = true
@@ -158,6 +161,7 @@ export function createImageTool(
         })
         throw error
       } finally {
+        releaseOutputs?.()
         clearTimeout(timer)
       }
     },

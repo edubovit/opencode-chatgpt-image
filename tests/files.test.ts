@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { test } from "node:test";
 import type { TestContext } from "node:test";
-import { readReferenceFile, readReferenceImage, resolveOutputPath, resolveReferencePath, writeImage } from "../src/files.ts";
+import { readReferenceFile, readReferenceImage, reserveOutputs, resolveOutputPath, resolveReferencePath, writeImage } from "../src/files.ts";
 
 const png = Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAAAXNSR0IArs4c6QAAAARnQU1BAACxjwv8YQUAAAAJcEhZcwAADsMAAA7DAcdvqGQAAAANSURBVBhXY/jPwPAfAAUAAf+mXJtdAAAAAElFTkSuQmCC", "base64");
 const jpeg = Buffer.from("/9j/4AAQSkZJRgABAQEAYABgAAD/2wBDAAMCAgMCAgMDAwMEAwMEBQgFBQQEBQoHBwYIDAoMDAsKCwsNDhIQDQ4RDgsLEBYQERMUFRUVDA8XGBYUGBIUFRT/2wBDAQMEBAUEBQkFBQkUDQsNFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBT/wAARCAABAAEDASIAAhEBAxEB/8QAHwAAAQUBAQEBAQEAAAAAAAAAAAECAwQFBgcICQoL/8QAtRAAAgEDAwIEAwUFBAQAAAF9AQIDAAQRBRIhMUEGE1FhByJxFDKBkaEII0KxwRVS0fAkM2JyggkKFhcYGRolJicoKSo0NTY3ODk6Q0RFRkdISUpTVFVWV1hZWmNkZWZnaGlqc3R1dnd4eXqDhIWGh4iJipKTlJWWl5iZmqKjpKWmp6ipqrKztLW2t7i5usLDxMXGx8jJytLT1NXW19jZ2uHi4+Tl5ufo6erx8vP09fb3+Pn6/8QAHwEAAwEBAQEBAQEBAQAAAAAAAAECAwQFBgcICQoL/8QAtREAAgECBAQDBAcFBAQAAQJ3AAECAxEEBSExBhJBUQdhcRMiMoEIFEKRobHBCSMzUvAVYnLRChYkNOEl8RcYGRomJygpKjU2Nzg5OkNERUZHSElKU1RVVldYWVpjZGVmZ2hpanN0dXZ3eHl6goOEhYaHiImKkpOUlZaXmJmaoqOkpaanqKmqsrO0tba3uLm6wsPExcbHyMnK0tPU1dbX2Nna4uPk5ebn6Onq8vP09fb3+Pn6/9oADAMBAAIRAxEAPwD50ooor8MP9Uz/2Q==", "base64");
@@ -99,6 +99,23 @@ test("concurrent output writers create exactly one file and never overwrite it",
   assert.equal(results.filter((result) => result.status === "rejected").length, 11);
 });
 
+test("pending file targets cannot also serve as directories, in either order", async t => {
+  const { root } = await workspace(t);
+  const reserve = async (path: string) => reserveOutputs(root, [path], [await resolveOutputPath(root, path)]);
+  const parent = "poster.png";
+  const child = "poster.png/child.png";
+  for (const [first, second] of [[parent, child], [child, parent]] as const) {
+    const release = await reserve(first);
+    try {
+      await assert.rejects(reserve(second), /in progress/);
+      const releaseSibling = await reserve("poster.png-backup/child.png");
+      releaseSibling();
+    } finally {
+      release();
+    }
+  }
+});
+
 test("output and reference resolution reject symlink/junction escapes", async (t) => {
   const { root, outside } = await workspace(t);
   await writeFile(join(outside, "reference.png"), png);
@@ -166,6 +183,16 @@ test("reference MIME types come from decodable PNG, JPEG and WebP bytes, not ext
     assert.equal(await resolveReferencePath(root, name), path);
     assert.equal(await readReferenceImage(path, signal()), `data:${mime};base64,${bytes.toString("base64")}`);
   }
+});
+
+test("PNG references require image data even when metadata, header and trailer are intact", async (t) => {
+  const { root } = await workspace(t);
+  const path = join(root, "no-data.png");
+  const idat = png.indexOf(Buffer.from("IDAT")) - 4;
+  const missingData = Buffer.concat([png.subarray(0, idat), png.subarray(-12)]);
+  assert.ok(missingData.length >= 57);
+  await writeFile(path, missingData);
+  await assert.rejects(readReferenceFile(path, signal()), /valid PNG, JPEG, or WebP/);
 });
 
 test("reference images must be regular supported image files", async (t) => {

@@ -4,7 +4,7 @@ Generate and edit images in OpenCode using either your ChatGPT subscription or t
 
 ## Install
 
-Targets OpenCode 2.4.3. Use Node.js 24+ and npm for this checkout:
+Targets OpenCode 2.5.1. Use Node.js 24+ and npm for this checkout:
 
 ```sh
 npm ci --ignore-scripts
@@ -23,7 +23,9 @@ The repository deliberately contains no `opencode.json`. Register the checkout *
 | `/images off` | Neither image tool | No new image calls |
 | `/images status` or `/images` | Report the current and default modes; no change | None |
 
-`options.defaultMode` sets the starting mode: `"chatgpt"` (the default if omitted), `"api"`, or `"off"`. Each session has its own selection. New and child sessions use the configured default; reloading the plugin resets overrides. Switching modes does not generate an image, change permissions, or erase history. A call already executing finishes on its original billing route unless cancelled. Calls never fall back to the other backend.
+`options.defaultMode` sets the starting mode: `"chatgpt"` (the default if omitted), `"api"`, or `"off"`. Each session has its own selection at the current OpenCode Location. New and child sessions use the configured default; reloading the plugin resets overrides. After moving a session, check `/images status`: the destination uses its own default or a previous selection for that session.
+
+Switching modes does not generate an image, change permissions, or erase history. A call already executing, including one waiting for approval, stays on its original billing route unless cancelled. Calls never fall back to the other backend.
 
 While drafting a prompt, press **Ctrl+P** and choose **Use ChatGPT subscription**, **Use paid OpenAI API**, **Disable image tools**, or **Image tools status** under **Images**. These actions preserve the draft. The TUI shows a session-local status notification; it does not insert a message or invoke a model.
 
@@ -45,7 +47,7 @@ While loaded, the plugin suppresses OpenCode's native `generate_image`, includin
 }
 ```
 
-Use `/connect` → **OpenAI** → a **Codex** browser or device login. OpenCode owns credential storage and refresh. The newer **Sign in with ChatGPT** plan-sharing connection and API-key connections do not authenticate this private endpoint.
+Use `/connect` → **OpenAI** → **Codex browser (legacy)** or **Codex device code (legacy)**. OpenCode owns credential storage and refresh. Shared identities, **Sign in with ChatGPT** plan-sharing and API keys cannot be used for this route. The plugin checks the active account before submission and never searches inactive accounts for an alternative.
 
 This is an unofficial integration with the private Codex backend. It can change without notice. The backend controls the image model, dimensions and quality; the plugin does not claim Flare/Sunburst selection or exact sizes. Generations consume your Codex allowance.
 
@@ -93,7 +95,9 @@ Callers can pass `null` to clear optional configured `output_compression`, `mode
 
 > Use openai_image to change only the cup color to red, using output/cup.png as a reference. Save it to output/red-cup.png.
 
-Both tools require `prompt` (1–32,000 characters) and `output_path`. Relative paths use the session's **server-local Location directory**, not an experimental working-directory override or a paired machine. Workspace-backed Locations are unsupported. Output paths must stay inside the Location directory, including resolved symbolic links. Existing outputs are never overwritten. Generation stays in the foreground and returns image attachments directly.
+Both tools require `prompt` (1–32,000 characters) and `output_path`. Use absolute paths or paths relative to the session's **server-local Location directory**. The tools do not follow `cd` or paired machines and reject `~/` shorthand and workspace connectors. Output paths must stay inside the Location directory, including resolved symbolic links. Existing outputs are never overwritten. Generation stays in the foreground and returns image attachments directly.
+
+Use the exact argument names. In particular, `reference_images` is an array. A typo such as `reference_image`, a null reference list or an invalid count stops the call before submission instead of silently generating from text or using a default batch size.
 
 ### Reference inputs
 
@@ -107,7 +111,7 @@ Attach or paste images into your message and describe how to use them. You do no
 
 For example: “Use the attached portraits to preserve my identity. Create five anime-style variations, keeping my glasses and hair.” In API mode the agent can use `n: 5` for variations of one prompt; distinct scene instructions need separate calls. Tool guidance tells the agent to select relevant references, state each image's role, and distinguish what to preserve from what to change.
 
-Handles identify a source message and file slot, not a global `[Image 1]` label. The list shows the newest 32 supported images in the current session's active context. Drafts, stashes, other sessions, and attachments no longer in active context are not available. Missing references cause an error, not silent text-only generation; reattach them if needed. PNG attachments can also serve as API masks or markup overlays. Attachment uploads do not depend on `allowExternalReferences` and do not reopen the original source path or URL.
+Handles identify a source message and file slot, not a global `[Image 1]` label. The `reference_images` field lists up to 32 recent supported images matched to user messages in the current request. Repeated mentions can be deduplicated without renumbering the stored files. Drafts, stashes, other sessions, and attachments no longer in active context are not available. Missing references cause an error; reattach them if needed. PNG attachments can also serve as API masks or markup overlays. Attachment uploads use the bytes OpenCode stored, which it may have resized. They do not depend on `allowExternalReferences` or reopen the original source path or URL.
 
 ### `chatgpt_image` arguments
 
@@ -170,6 +174,8 @@ Transport is nonstreaming: the tool returns final images, not partial previews. 
 ## Safety and previews
 
 - Prompts and reference images are uploaded to OpenAI. Generation approval uses `chatgpt_image` or `openai_image` with the requested model ID. Output writes separately require `edit`; inputs require `read` or `webfetch`. For local files the plugin checks OpenCode's slash-separated path relative to the session when internal, as well as the canonical absolute path. A deny on either applies. If your rules deny by default, allow both forms for the files you intend to use. Outputs are not redirected to a different canonical path after approval.
+- To restrict a billing route, set permissions for its own tool. A rule for native `generate_image` does not cover these tools. Managed `tool.use` denials can target `chatgpt_image:*` or `openai_image:*`.
+- Before submission the plugin checks all destinations again and rejects overlap with outputs already in progress in the same plugin instance. Another process can still create a file during generation; exclusive writes protect that file, but the request may already have incurred charges.
 - **Allow always** for a local file proposes only its canonical absolute path. An explicit `ask` on the relative path can still prompt on later calls.
 - Requests stop waiting after five minutes or cancellation. Remote work may still complete and incur allowance usage or API charges. Never automatically retry an ambiguous failure.
 - API responses are capped at 256 MiB, decoded images at 32 MiB each. If a later file write fails, already saved images remain and their paths are reported.

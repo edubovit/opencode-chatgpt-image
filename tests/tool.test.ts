@@ -162,6 +162,24 @@ test("existing outputs fail before spending quota", async t => {
   assert.equal(await readFile(join(f.directory, "exists.png"), "utf8"), "keep")
 })
 
+test("subscription checks the destination again after approval and before spending quota", async t => {
+  const f = await fixture(t)
+  t.mock.method(f.call, "progress", () => writeFile(join(f.directory, "new.png"), "user file"))
+  await assert.rejects(f.run({ prompt: "Test", output_path: "new.png" }), /already exists/)
+  assert.equal(f.requests, 0)
+  assert.equal(await readFile(join(f.directory, "new.png"), "utf8"), "user file")
+})
+
+for (const extra of [{ reference_image: "photo.png" }, { reference_images: null }, { background: null }, { output_path: "~/image.png" }]) {
+  test(`invalid subscription input cannot silently become an ordinary generation: ${JSON.stringify(extra)}`, async t => {
+    const f = await fixture(t)
+    await assert.rejects(f.run({ prompt: "Test", output_path: "new.png", ...extra }))
+    assert.equal(f.requests, 0)
+    assert.equal(f.credentialReads, 0)
+    assert.deepEqual(f.permissions, [])
+  })
+}
+
 for (const input of [null, {}, { prompt: " ", output_path: "new.png" }, { prompt: "test", output_path: "new.png", model: "gpt-image-2.5-sunburst" }, { prompt: "test", output_path: "new.png", reference_images: [null] }, { prompt: "test", output_path: "new.png", reference_images: Array(6).fill("ref.png") }, { prompt: "test", output_path: "new.png", background: "wrong" }]) {
   test(`rejects invalid arguments before permission or network: ${JSON.stringify(input)}`, async t => {
     const f = await fixture(t)
@@ -208,6 +226,30 @@ test("subscription rejects an account switch during progress without refreshing 
   assert.equal(f.requests, 0)
 })
 
+test("account selection is confirmed after the post-approval location read", async t => {
+  const f = await fixture(t)
+  const get = f.ctx.session.get
+  let selected = connection
+  t.mock.method(f.ctx.integration.connection, "active", async () => selected)
+  t.mock.method(f.ctx.session, "get", async (input: Parameters<typeof get>[0]) => {
+    if (f.credentialReads) selected = Connection.CredentialInfo.make({ ...connection, id: Credential.ID.make("cred_other") })
+    return get(input)
+  })
+  await assert.rejects(f.run(), /account changed/)
+  assert.equal(f.requests, 0)
+})
+
+test("a session move during account confirmation blocks subscription dispatch", async t => {
+  const f = await fixture(t)
+  t.mock.method(f.ctx.integration.connection, "active", async () => {
+    if (f.credentialReads) f.move(join(f.directory, "moved"))
+    return connection
+  })
+  await assert.rejects(f.run(), /session moved/)
+  assert.equal(f.credentialReads, 1)
+  assert.equal(f.requests, 0)
+})
+
 test("subscription rejects workspace connectors before resolving host paths or consuming allowance", async t => {
   const f = await fixture(t)
   const directory = join(f.directory, "not-on-server")
@@ -240,6 +282,23 @@ test("does not borrow the plugin instance's worktree for another session locatio
 })
 
 for (const kind of ["session", "unload", "timeout"] as const) {
+  test(`${kind} during initial account selection prevents a later refresh`, async t => {
+    const f = await fixture(t)
+    const keepAlive = setTimeout(() => {}, 2000)
+    t.after(() => clearTimeout(keepAlive))
+    const selection = Promise.withResolvers<typeof connection>()
+    t.mock.method(f.ctx.integration.connection, "active", () => {
+      if (kind === "session") f.controller.abort()
+      if (kind === "unload") f.lifetime.abort()
+      return selection.promise
+    })
+    await assert.rejects(f.run(undefined, kind === "timeout" ? 75 : 1000), /timed out|cancelled/)
+    selection.resolve(connection)
+    await new Promise(resolve => setImmediate(resolve))
+    assert.equal(f.credentialReads, 0)
+    assert.equal(f.requests, 0)
+  })
+
   test(`${kind} cancellation stops a pending request and does not save output`, async t => {
     const f = await fixture(t)
     const keepAlive = setTimeout(() => {}, 2000)

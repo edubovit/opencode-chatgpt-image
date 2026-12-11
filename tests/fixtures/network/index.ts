@@ -17,6 +17,8 @@ export default Plugin.define({
     const apiKey = String(ctx.options.token);
     const oauthToken = ctx.options.oauthToken;
     const account = String(ctx.options.account);
+    const attachmentPNGs = ctx.options.attachmentPNGs;
+    const expectedImages = Array.isArray(attachmentPNGs) ? [...attachmentPNGs, PNG] : [];
     if (new URL(origin).hostname !== '127.0.0.1' || !apiKey.startsWith('synthetic-') || !account.startsWith('synthetic-')
       || (oauthToken !== undefined && (typeof oauthToken !== 'string' || !oauthToken.startsWith('synthetic-') || oauthToken === apiKey))) {
       throw new Error('Invalid synthetic network fixture configuration.');
@@ -52,8 +54,8 @@ export default Plugin.define({
           references = uploads.length;
           if (references !== 3) throw new Error('API edit reference count failed.');
           for (const [index, image] of uploads.entries()) {
-            if (!(image instanceof File) || image.type !== 'image/png' || image.name !== ['attachment-1.png', 'attachment-2.png', 'generate.png'][index]
-              || Buffer.from(await image.arrayBuffer()).toString('base64') !== PNG) throw new Error('API edit upload failed.');
+            if (!(image instanceof File) || image.type !== 'image/png' || image.name !== ['attachment-1.png', 'attachment-3.png', 'generate.png'][index]
+              || Buffer.from(await image.arrayBuffer()).toString('base64') !== expectedImages[index]) throw new Error('API edit upload failed.');
           }
           request = Object.fromEntries([...init.body].filter(([name]) => name !== 'image[]'));
         } else {
@@ -61,7 +63,7 @@ export default Plugin.define({
           request = JSON.parse(String(init.body)) as Record<string, unknown>;
           const images = request.images as { image_url: string }[] | undefined;
           references = images?.length ?? 0;
-          if (images?.some(image => image.image_url !== `data:image/png;base64,${PNG}`)) throw new Error('ChatGPT edit upload failed.');
+          if (images?.some((image, index) => image.image_url !== `data:image/png;base64,${expectedImages[index]}`)) throw new Error('ChatGPT edit upload failed.');
         }
         if (api) {
           const extra = request.output_format === 'svg' || request.output_format === 'gif';

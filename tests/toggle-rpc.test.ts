@@ -20,21 +20,13 @@ function fixture() {
   let disposed = false
   const toasts: ToastOptions[] = []
   const used = {
-    client: {
-      rpc(definition: typeof ImageToggleRpc) {
-        assert.equal(definition, ImageToggleRpc)
-        return {
-          events: {
-            on(name: "status", callback: (event: StatusEvent) => void) {
-              assert.equal(name, "status")
-              listener = callback
-              return () => { disposed = true }
-            },
-          },
-        }
-      },
-    },
     data: {
+      on(type: StatusEvent["type"], callback: (event: StatusEvent) => void) {
+        assert.equal(type, "rpc.opencode-chatgpt-image.toggle.status")
+        assert.equal(listener, undefined, "Only one listener should be bound to the TUI event bus.")
+        listener = callback
+        return () => { disposed = true }
+      },
       session: {
         get(sessionID: string) {
           assert.equal(sessionID, route.type === "session" ? route.sessionID : undefined)
@@ -49,7 +41,7 @@ function fixture() {
   }
   const context = new Proxy(used, {
     get(target, property) {
-      if (property === "client" || property === "data" || property === "ui") return target[property]
+      if (property === "data" || property === "ui") return target[property]
       throw new Error(`Unexpected host capability: ${String(property)}`)
     },
   }) as unknown as Plugin.Context

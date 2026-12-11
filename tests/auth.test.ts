@@ -4,6 +4,7 @@ import { Connection, Credential, Integration } from "@opencode/plugin"
 import { prepareCodexAuth, type Connections } from "../src/auth.ts"
 
 const connection = Connection.CredentialInfo.make({ type: "credential", id: Credential.ID.make("cred_test"), label: "Test", method: "oauth" })
+const shared = Connection.CredentialInfo.make({ ...connection, experimental: { identity: "secret-identity" } })
 const credential = (method = "chatgpt-browser", metadata: Record<string, unknown> = { accountID: "test-account" }) => Credential.OAuth.make({
   type: "oauth", methodID: Integration.MethodID.make(method), access: "test-access", refresh: "test-refresh",
   expires: Date.now() + 3_600_000, metadata,
@@ -11,7 +12,7 @@ const credential = (method = "chatgpt-browser", metadata: Record<string, unknown
 
 function createAuthResolver(connections: Connections) {
   return async () => {
-    const confirmAuth = await prepareCodexAuth(connections)
+    const confirmAuth = await prepareCodexAuth(connections, new AbortController().signal)
     return confirmAuth()
   }
 }
@@ -50,6 +51,64 @@ test("concurrent invocations follow their own active-account checks", async () =
 test("zero expiry means no lifetime supplied by the issuer", async () => {
   const resolve = createAuthResolver({ async active() { return connection }, async resolve() { return { ...credential(), expires: 0 } } })
   assert.equal((await resolve()).accessToken, "test-access")
+})
+
+test("rejects a credential that expires while confirming the active account", async t => {
+  t.mock.timers.enable({ apis: ["Date"], now: 1_000 })
+  let selections = 0
+  const confirmAuth = await prepareCodexAuth({
+    async active() {
+      if (++selections === 2) t.mock.timers.tick(100)
+      return connection
+    },
+    async resolve() { return { ...credential(), expires: Date.now() + 100 } },
+  }, new AbortController().signal)
+  await assert.rejects(confirmAuth(), /expired Codex credential/)
+})
+
+test("cancellation during active connection selection prevents credential resolution", async () => {
+  const controller = new AbortController()
+  const selection = Promise.withResolvers<typeof connection>()
+  let resolutions = 0
+  const pending = prepareCodexAuth({
+    active() { return selection.promise },
+    async resolve() { resolutions++; return credential() },
+  }, controller.signal)
+  controller.abort(new Error("secret-abort-reason"))
+  selection.resolve(connection)
+  await assert.rejects(pending, error => {
+    assert.ok(error instanceof Error)
+    assert.equal(error.name, "AbortError")
+    assert.doesNotMatch(error.stack ?? "", /secret-/)
+    assert.equal(error.cause, undefined)
+    return true
+  })
+  assert.equal(resolutions, 0)
+})
+
+test("rejects a shared identity before resolving or refreshing it", async () => {
+  let resolutions = 0
+  const resolve = createAuthResolver({
+    async active() { return shared },
+    async resolve() { resolutions++; return credential() },
+  })
+  await assert.rejects(resolve(), error => {
+    assert.ok(error instanceof Error)
+    assert.match(error.message, /Codex browser or device login/)
+    assert.doesNotMatch(error.stack ?? "", /secret-identity/)
+    return true
+  })
+  assert.equal(resolutions, 0)
+})
+
+test("rejects a shared identity at confirmation even with the same credential ID", async () => {
+  let active = connection
+  const confirmAuth = await prepareCodexAuth({
+    async active() { return active },
+    async resolve() { return credential() },
+  }, new AbortController().signal)
+  active = shared
+  await assert.rejects(confirmAuth(), /account changed/)
 })
 
 for (const active of [undefined, { type: "env", name: "OPENAI_API_KEY" }, { ...connection, method: "key" }, { ...connection, method: "external" }] as const) {

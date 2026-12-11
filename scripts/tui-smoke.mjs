@@ -3,7 +3,7 @@ import { spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { once } from 'node:events';
 import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
-import { createServer } from 'node:http';
+import { createServer, request as forward } from 'node:http';
 import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve, sep } from 'node:path';
@@ -40,6 +40,7 @@ let hostURL = '';
 let hostOutput = '';
 let eventTask;
 let eventConnected = false;
+let tuiEventStream;
 let failure;
 let requests = 0;
 let terminal;
@@ -55,6 +56,24 @@ const provider = createServer((request, response) => {
   failure = `Unexpected synthetic network request: ${request.method} ${request.url}`;
   request.resume();
   response.writeHead(500).end('No model or image requests are allowed in the palette test.');
+});
+
+// Drop only the TUI's event connection. The independent status observer stays
+// connected to the private host so a missing toast is distinct from a missing event.
+const relay = createServer((request, response) => {
+  const upstream = forward(hostURL, {
+    method: request.method, path: request.url, headers: { ...request.headers, host: new URL(hostURL).host },
+  }, incoming => {
+    response.writeHead(incoming.statusCode, incoming.headers);
+    if (request.url.split('?')[0] === '/api/event' && incoming.statusCode === 200) {
+      incoming.once('data', () => { tuiEventStream = response; });
+    }
+    incoming.on('error', () => response.destroy());
+    incoming.pipe(response);
+  });
+  upstream.on('error', () => response.destroy());
+  response.on('close', () => upstream.destroy());
+  request.pipe(upstream);
 });
 
 async function until(condition, message, timeout = 25_000) {
@@ -221,8 +240,11 @@ try {
     api(`${sessionPath}/message`), api(`${sessionPath}/context`), api(`${sessionPath}/inbox`), api('/api/provider'),
   ]);
   stage = 'actual TUI startup';
+  relay.listen(0, '127.0.0.1');
+  await once(relay, 'listening');
+  const tuiURL = `http://127.0.0.1:${relay.address().port}`;
   terminal = new Terminal({ cols: 120, rows: 36, allowProposedApi: true, scrollback: 0 });
-  child = pty.spawn(executable, ['--server', hostURL, '--session', session, workspace], { cols: 120, rows: 36, cwd: workspace, env, name: 'xterm-256color' });
+  child = pty.spawn(executable, ['--server', tuiURL, '--session', session, workspace], { cols: 120, rows: 36, cwd: workspace, env, name: 'xterm-256color' });
   exited = new Promise(done => child.onExit(event => { exitCode = event.exitCode; done(event.exitCode); }));
   terminal.onData(value => { if (exitCode === undefined) child.write(value); });
   child.onData(value => {
@@ -259,6 +281,13 @@ try {
   ];
   const labels = { off: 'Off', chatgpt: 'ChatGPT subscription', api: 'Paid OpenAI API' };
   for (const [title, mode] of actions) {
+    if (title === 'Use paid OpenAI API') {
+      stage = 'TUI event stream reconnect before paid mode';
+      const previous = tuiEventStream;
+      assert(previous && !previous.destroyed, 'TUI event stream was not open.');
+      previous.destroy();
+      await until(() => tuiEventStream !== previous && !tuiEventStream.destroyed, 'TUI did not reconnect to the event stream.');
+    }
     stage = `${title} (${mode})`;
     const expectedToast = `${labels[mode]} (default: Off)`;
     await until(async () => !(await screen()).includes(expectedToast), 'Previous matching toast did not clear.');
@@ -317,6 +346,12 @@ try {
       child.kill();
     }
   });
+  if (relay.listening) await cleanup(async () => {
+    const closed = once(relay, 'close');
+    relay.close();
+    relay.closeAllConnections();
+    await bounded(closed, 'TUI relay did not close.');
+  });
   if (host && host.exitCode === null && host.signalCode === null) await cleanup(async () => {
     const closed = once(host, 'exit');
     host.kill();
@@ -334,4 +369,4 @@ try {
   await cleanup(() => rm(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 }));
 }
 
-if (passed) console.log(`SYNTHETIC ONLY — actual OpenCode ${baseline} TUI: Ctrl+P selected ChatGPT subscription, paid OpenAI API, and off; status checked in each mode. Fresh session-scoped events/toasts for all seven actions; draft preserved and editable. No model/image requests, provider/model changes, history/context/inbox changes or saved credentials. Owned TUI/host and temporary state cleaned up. Screens and raw VT: output/tui-smoke/.`);
+if (passed) console.log(`SYNTHETIC ONLY — actual OpenCode ${baseline} TUI: Ctrl+P selected ChatGPT subscription, paid OpenAI API, and off; status checked in each mode. Fresh session-scoped events/toasts for all seven actions across an event stream reconnect; draft preserved and editable. No model/image requests, provider/model changes, history/context/inbox changes or saved credentials. Owned TUI/host and temporary state cleaned up. Screens and raw VT: output/tui-smoke/.`);

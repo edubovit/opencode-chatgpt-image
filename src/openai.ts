@@ -1,6 +1,7 @@
 import { Buffer } from 'node:buffer';
 import { posix } from 'node:path';
 import { validGif, validSvg } from './extra-formats.ts';
+import { validPng } from './files.ts';
 import { ImageRequestError, imageCancellation, imageResponseMetadata, imageStatusError } from './image-response.ts';
 import type { ImageErrorCategory, ImageErrorPhase, ImageResponseMetadata } from './image-response.ts';
 
@@ -10,7 +11,6 @@ export type ApiImage = { bytes: Buffer; mime: string } & ImageResponseMetadata;
 const MAX_REQUEST_BYTES = 200 * 1024 * 1024;
 const MAX_BODY_BYTES = 256 * 1024 * 1024;
 const MAX_IMAGE_BYTES = 32 * 1024 * 1024;
-const PNG_SIGNATURE = Buffer.from('89504e470d0a1a0a', 'hex');
 
 class ImageError extends ImageRequestError {
   constructor(message: string, category: ImageErrorCategory = 'invalid_response', phase: ImageErrorPhase = 'response') {
@@ -70,28 +70,6 @@ async function readBody(response: Response, signal: AbortSignal): Promise<string
     if (!complete) abort();
     reader.releaseLock();
   }
-}
-
-function validPng(bytes: Buffer): boolean {
-  if (bytes.length < 57 || !bytes.subarray(0, 8).equals(PNG_SIGNATURE)
-    || bytes.readUInt32BE(8) !== 13 || bytes.toString('latin1', 12, 16) !== 'IHDR') return false;
-  const width = bytes.readUInt32BE(16);
-  const height = bytes.readUInt32BE(20);
-  const depths: Record<number, readonly number[]> = { 0: [1, 2, 4, 8, 16], 2: [8, 16], 3: [1, 2, 4, 8], 4: [8, 16], 6: [8, 16] };
-  if (!width || !height || width > 0x7fffffff || height > 0x7fffffff
-    || !depths[bytes[25]!]?.includes(bytes[24]!)
-    || bytes[26] !== 0 || bytes[27] !== 0 || bytes[28]! > 1) return false;
-  let offset = 33;
-  let hasData = false;
-  while (offset + 12 <= bytes.length) {
-    const length = bytes.readUInt32BE(offset);
-    const type = bytes.toString('latin1', offset + 4, offset + 8);
-    if (length > bytes.length - offset - 12 || type === 'IHDR') return false;
-    offset += length + 12;
-    if (type === 'IDAT' && length > 0) hasData = true;
-    if (type === 'IEND') return length === 0 && offset === bytes.length && hasData;
-  }
-  return false;
 }
 
 function validJpeg(bytes: Buffer): boolean {

@@ -330,6 +330,37 @@ test("a relative deny on the second output blocks the whole API batch", async t 
   await assert.rejects(lstat(join(f.directory, "output")), { code: "ENOENT" })
 })
 
+test("a late collision on another batch member stops the entire request before billing", async t => {
+  const f = await fixture(t)
+  t.mock.method(f.call, "progress", () => writeFile(join(f.directory, "result-2.png"), "user file"))
+  await assert.rejects(f.run({ prompt: "Test", output_path: "result.png", n: 2 }), /already exists/)
+  assert.equal(f.requests, 0)
+  await assert.rejects(lstat(join(f.directory, "result.png")), { code: "ENOENT" })
+})
+
+test("overlapping API batches cannot both spend on the same destination; failures release all paths", async t => {
+  const f = await fixture(t)
+  const started = Promise.withResolvers<void>()
+  const release = Promise.withResolvers<void>()
+  f.fetch(async () => {
+    started.resolve()
+    if (f.requests === 1) await release.promise
+    return new Response(null, { status: 400 })
+  })
+  const input = { prompt: "Test", output_path: "poster.png", n: 2 }
+  const first = assert.rejects(f.run(input), /remote_rejected/)
+  await started.promise
+  try {
+    await assert.rejects(f.run({ ...input, output_path: "./poster-2.png" }), /in progress/)
+    assert.equal(f.requests, 1)
+  } finally {
+    release.resolve()
+    await first
+  }
+  await assert.rejects(f.run(input), /remote_rejected/)
+  assert.equal(f.requests, 2)
+})
+
 for (const [format, extension, bytes] of [["png", "png", png], ["jpeg", "jpg", jpeg], ["jpeg", "jpeg", jpeg], ["webp", "webp", webp]] as const) {
   test(`saves ${format} as .${extension} with matching attachment MIME`, async t => {
     const f = await fixture(t, { output_format: "png" })
@@ -414,7 +445,8 @@ for (const action of ["openai_image", "read", "edit"]) {
 for (const extra of [
   { apiKey: key }, { defaultMode: "chatgpt" }, { mode: "chatgpt" }, { enabledByDefault: true },
   { endpoint: "https://example.invalid" }, { baseURL: "https://example.invalid" },
-  { stream: true }, { n: 0 }, { n: 1.5 }, { quality: "wrong" }, { output_format: "gif" },
+  { stream: true }, { n: 0 }, { n: 1.5 }, { n: null }, { size: null }, { quality: "wrong" }, { output_format: "gif" },
+  { reference_image: "photo.png" }, { reference_images: null }, { output_path: "~/image.png" },
   { reference_images: Array(17).fill("ref.png") }, { reference_images: [null] },
   { mask: "mask.png" }, { markup: "markup.png" },
   { reference_images: ["ref.png"], mask: "mask.png", markup: "markup.png" },

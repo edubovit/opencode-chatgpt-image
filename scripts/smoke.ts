@@ -18,9 +18,10 @@ type SessionMode = Route | 'off';
 type CommandError = 'CommandNotFoundError' | 'CommandExecutionError';
 type SmokePermission = { action: string; resource: string; effect?: 'allow' | 'deny' };
 type Scenario = {
-  operation: 'generate' | 'edit' | 'deny' | 'deny-read' | 'deny-model' | 'cancel' | 'probe' | 'catalog-reload' | 'code-mode' | 'forged' | 'stale' | 'nested' | 'inflight' | 'switched' | 'rejected' | 'foreign-attachment' | 'svg' | 'gif';
+  operation: 'generate' | 'edit' | 'deny' | 'deny-read' | 'deny-model' | 'cancel' | 'probe' | 'catalog-reload' | 'code-mode' | 'forged' | 'stale' | 'stale-native' | 'nested' | 'inflight' | 'switched' | 'rejected' | 'foreign-attachment' | 'singular-reference' | 'null-references' | 'null-count' | 'svg' | 'gif';
   route: Route;
   requests: ObjectValue[];
+  callID?: string;
   release?: () => void;
 };
 
@@ -44,6 +45,11 @@ const executable = process.env.OPENCODE_BIN ?? (process.platform === 'win32'
   : 'opencode');
 const tempBase = join(tmpdir(), 'opencode');
 const png = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+ip1sAAAAASUVORK5CYII=', 'base64');
+// Distinct from each other and generate.png so repeated or reordered uploads fail.
+const attachmentPNGs = [
+  'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAAAXNSR0IArs4c6QAAAARnQU1BAACxjwv8YQUAAAAJcEhZcwAADsMAAA7DAcdvqGQAAAANSURBVBhXY/jPwPAfAAUAAf+mXJtdAAAAAElFTkSuQmCC',
+  'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGP4//8/AwAI/AL+p5qgoAAAAABJRU5ErkJggg==',
+];
 await mkdir(tempBase, { recursive: true });
 const root = await mkdtemp(join(tempBase, 'image-synthetic-smoke-'));
 const workspace = join(root, 'workspace');
@@ -101,10 +107,38 @@ function array(value: Json | undefined): Json[] {
   return value;
 }
 
-function imageURLs(value: Json): string[] {
-  if (Array.isArray(value)) return value.flatMap(imageURLs);
-  if (!value || typeof value !== 'object') return [];
-  return Object.entries(value).flatMap(([key, item]) => key === 'url' && typeof item === 'string' && item.startsWith('data:image/') ? [item] : imageURLs(item));
+function continuation({ requests, callID }: Scenario) {
+  check(requests.length === 2 && callID, 'Expected one tool request and one continuation.');
+  const messages = array(requests[1]!.messages).map(object);
+  const index = messages.findIndex(message => message.role === 'tool' && message.tool_call_id === callID);
+  check(index !== -1, 'Current tool result did not reach the immediate next model request.');
+  // OpenAI-compatible Chat places tool media in a user message following the result.
+  return { result: messages[index]!, media: messages[index + 1] };
+}
+
+function editPrompt() {
+  let text = 'Synthetic edit fixture.';
+  // The host deduplicates repeated inline mentions for the model, but retains all three file slots.
+  const files = [0, 0, 1].map(index => {
+    const name = `clipboard-${index + 1}.png`;
+    const start = text.length + 1;
+    text += ` @${name}`;
+    return { uri: `data:image/png;base64,${attachmentPNGs[index]}`, name, mention: { text: `@${name}`, start, end: text.length } };
+  });
+  return { text, files };
+}
+
+function referenceDescription(tool: ObjectValue): string {
+  const description = tool.description;
+  check(typeof description === 'string' && description.length <= 2048 && !description.includes('attachment:msg_'),
+    'Top-level image tool description exceeded 2048 characters or contained attachment handles.');
+  check(description.includes('what to preserve') && description.includes('reference_images order'), 'Image tool lost reference-use guidance.');
+  const schema = object(tool.parameters);
+  check(schema.additionalProperties === false && array(schema.required).includes('prompt') && array(schema.required).includes('output_path'),
+    'Enabled image tool lost its strict argument schema.');
+  const references = object(object(schema.properties).reference_images);
+  check(references.type === 'array' && typeof references.description === 'string', 'Image tool lost its reference_images field description.');
+  return references.description;
 }
 
 async function body(request: IncomingMessage): Promise<ObjectValue> {
@@ -134,6 +168,12 @@ const provider = createServer((request, response) => {
       return;
     }
     check(request.method === 'POST', 'Unexpected fixture HTTP method.');
+    if (request.url?.startsWith('/v1/images/')) {
+      backendAttempts++;
+      fixtureError = 'Native tool dispatched to the synthetic image endpoint.';
+      response.writeHead(400).end(fixtureError);
+      return;
+    }
     const payload = await body(request);
     if (request.url === '/image-event') {
       if (payload.operation === 'backend-attempt') {
@@ -159,11 +199,20 @@ const provider = createServer((request, response) => {
     check(scenario, 'Unexpected synthetic model session.');
     scenario.requests.push(payload);
     check(scenario.requests.length <= 2, 'Unexpected additional synthetic model request.');
-    check(!hasCredential(payload.tools ?? []), 'Image tool schema exposed a synthetic credential.');
+    check(!hasCredential(payload), 'A synthetic image credential reached the model request.');
+    const schemas = JSON.stringify(payload.tools ?? []);
+    check(!attachmentPNGs.some(data => schemas.includes(data)), 'Attachment catalog exposed base64 to tool arguments.');
+    if (scenario.operation === 'foreign-attachment') check(!schemas.includes('attachment:msg_'), 'Attachment catalog leaked across sessions.');
+    const callTool = (name: string, args: object) => {
+      scenario.callID = `call_${randomUUID()}`;
+      stream(response, {
+        role: 'assistant', tool_calls: [{ index: 0, id: scenario.callID, type: 'function', function: { name, arguments: JSON.stringify(args) } }],
+      }, 'tool_calls');
+    };
     if (scenario.operation === 'code-mode' && scenario.requests.length === 1) {
       check(array(payload.tools).some(item => object(object(item).function).name === 'execute'), 'Catalog probe was not offered Code Mode.');
       const code = `const paths = ${JSON.stringify(imageToolNames.map(name => `tools.${name}`))}; return "image-catalog:" + paths.filter(path => search({query: path}).items.some(item => item.path === path)).join(",");`;
-      stream(response, { role: 'assistant', tool_calls: [{ index: 0, id: `call_${randomUUID()}`, type: 'function', function: { name: 'execute', arguments: JSON.stringify({ code }) } }] }, 'tool_calls');
+      callTool('execute', { code });
       return;
     }
     if (scenario.operation === 'probe' || scenario.operation === 'catalog-reload' || scenario.operation === 'code-mode') {
@@ -171,6 +220,11 @@ const provider = createServer((request, response) => {
       return;
     }
     const imageTools = registeredImageTools(payload);
+    if (scenario.operation === 'stale-native' && scenario.requests.length === 1) {
+      check(isDeepStrictEqual(imageTools, [nativeTool]), 'Held request did not capture the native image tool.');
+      scenario.release = () => callTool(nativeTool, { prompt: 'synthetic native image', model: `${providerID}/synthetic-image`, path: 'stale-native.png' });
+      return;
+    }
     const selected = statusOverrides.get(sessionID) ?? defaultMode;
     check(isDeepStrictEqual(imageTools, visible(selected)), `Unexpected image tools for ${scenario.operation} request ${scenario.requests.length}: ${JSON.stringify(imageTools)}.`);
     const routeTool = scenario.operation === 'nested' ? nestedProbe : toolsByRoute[scenario.route];
@@ -178,13 +232,14 @@ const provider = createServer((request, response) => {
       const tool = array(payload.tools).map(item => object(object(item).function)).find(item => item.name === routeTool);
       check(scenario.operation === 'forged' ? !tool : tool, 'Synthetic model did not receive the expected image schema.');
       if (scenario.operation === 'edit') {
-        const description = String(tool?.description);
-        attachmentHandles = [...description.matchAll(/attachment:msg_[A-Za-z0-9_-]+:[1-9][0-9]*/g)].map(match => match[0]);
-        check(attachmentHandles.length === 2, 'Attached images were not advertised as exact message-specific handles.');
-        check(!description.includes(png.toString('base64')), 'Attachment catalog exposed base64 to tool arguments.');
-        check(description.includes('what to preserve') && description.includes('reference_images order'), 'Image tool lost reference-use guidance.');
+        const user = array(payload.messages).map(object).findLast(message => message.role === 'user' && Array.isArray(message.content));
+        const images = array(user?.content).map(object).filter(part => part.type === 'image_url').map(part => object(part.image_url).url);
+        check(isDeepStrictEqual(images, attachmentPNGs.map(data => `data:image/png;base64,${data}`)), 'Repeated inline mention did not yield two distinct model images.');
+        const description = referenceDescription(tool!);
+        attachmentHandles = description.match(/attachment:msg_[A-Za-z0-9_-]+:[1-9][0-9]*/g) ?? [];
+        check(attachmentHandles.length === 2 && attachmentHandles[0]!.endsWith(':1') && attachmentHandles[1] === attachmentHandles[0]!.replace(/:1$/, ':3'),
+          'Deduplicated reference_images catalog did not preserve the original message slots 1 and 3.');
       }
-      if (scenario.operation === 'foreign-attachment') check(!String(tool?.description).includes(attachmentHandles[0]!), 'Attachment catalog leaked across sessions.');
       const args = scenario.operation === 'nested' ? {} : {
         prompt: scenario.operation === 'cancel' ? 'synthetic cancellation' : scenario.operation === 'inflight' ? 'synthetic inflight' : scenario.operation === 'rejected' ? 'synthetic rejection' : 'synthetic image',
         output_path: `${scenario.operation}.${['svg', 'gif'].includes(scenario.operation) ? scenario.operation : 'png'}`,
@@ -195,12 +250,12 @@ const provider = createServer((request, response) => {
         ...(scenario.operation === 'deny' ? { output_path: 'restricted/deny.png' } : {}),
         ...(scenario.operation === 'deny-read' ? { reference_images: ['restricted/reference.png'] } : {}),
         ...(scenario.operation === 'foreign-attachment' ? { reference_images: [attachmentHandles[0]!] } : {}),
+        ...(scenario.operation === 'singular-reference' ? { reference_image: 'reference.png' } : {}),
+        ...(scenario.operation === 'null-references' ? { reference_images: null } : {}),
+        ...(scenario.operation === 'null-count' ? { n: null } : {}),
       };
-      const reply = () => stream(response, {
-        role: 'assistant', tool_calls: [{ index: 0, id: `call_${randomUUID()}`, type: 'function', function: { name: routeTool, arguments: JSON.stringify(args) } }],
-      }, 'tool_calls');
-      if (scenario.operation === 'stale') scenario.release = reply;
-      else reply();
+      if (scenario.operation === 'stale') scenario.release = () => callTool(routeTool, args);
+      else callTool(routeTool, args);
       return;
     }
     stream(response, { role: 'assistant', content: 'Synthetic fixture completed.' }, 'stop');
@@ -285,31 +340,30 @@ function registeredImageTools(payload: ObjectValue): Json[] {
   return array(payload.tools ?? []).map(tool => object(object(tool).function).name ?? null).filter(name => typeof name === 'string' && imageToolNames.includes(name)).sort();
 }
 
-function toolState(messages: ObjectValue[], expected: string = toolName): ObjectValue {
+async function toolState(sessionID: string, expected: string = toolName): Promise<ObjectValue> {
+  const messages = await context(sessionID);
   const tools = messages.filter(message => message.type === 'assistant').flatMap(message => array(message.content)).map(object);
   const tool = tools.findLast(part => part.type === 'tool');
-  check(tool?.name === expected, `Latest tool invocation was not ${expected}.`);
+  check(tool?.name === expected && tool.id === scenarios.get(sessionID)?.callID, `Latest tool invocation was not the current ${expected} call.`);
+  check(!hasCredential(tool), 'Stored tool invocation exposed a synthetic credential.');
   return object(tool.state);
 }
 
-async function runScenario(sessionID: string, operation: Scenario['operation'], route: Route = mode, switchTo?: SessionMode): Promise<Scenario> {
+async function runScenario(sessionID: string, operation: Scenario['operation'], route: Route = mode, whileHeld?: () => Promise<void>): Promise<Scenario> {
   const scenario: Scenario = { operation, route, requests: [] };
   scenarios.set(sessionID, scenario);
   const before = events.length;
-  await api(`/api/session/${sessionID}/prompt`, 'POST', {
-    text: `Synthetic ${operation} fixture.`,
-    ...(operation === 'edit' ? { files: [1, 2].map(index => ({ uri: `data:image/png;base64,${png.toString('base64')}`, name: `clipboard-${index}.png` })) } : {}),
-  });
-  if (operation === 'stale') {
-    check(switchTo, 'Stale scenario must select a replacement mode.');
+  await api(`/api/session/${sessionID}/prompt`, 'POST', operation === 'edit' ? editPrompt() : { text: `Synthetic ${operation} fixture.` });
+  if (operation === 'stale' || operation === 'stale-native') {
+    check(whileHeld, 'Stale scenario must change the active tools.');
     await eventually(() => Boolean(scenario.release), 'Synthetic stale request did not capture the enabled tool schema.');
-    await command(sessionID, switchTo, false);
+    await whileHeld();
     scenario.release!();
   }
   if (operation === 'inflight') {
-    check(switchTo, 'Running scenario must select a replacement mode.');
+    check(whileHeld, 'Running scenario must change the active tools.');
     await eventually(() => Boolean(pendingImage), 'Synthetic generation did not start its held response.');
-    await command(sessionID, switchTo, false);
+    await whileHeld();
     pendingImage!.writeHead(204).end();
     pendingImage = undefined;
   }
@@ -367,10 +421,8 @@ async function inventory(expected: readonly string[], reload = false, sessionID?
   if (JSON.stringify(advertised) === wanted) {
     for (const name of expected.filter(name => name === 'chatgpt_image' || name === 'openai_image')) {
       const tool = array(probe.requests[0]!.tools).map(item => object(object(item).function)).find(tool => tool.name === name);
-      check(tool && typeof tool.description === 'string' && tool.description.length > 0, 'Enabled image tool lost its description.');
-      const schema = object(tool.parameters);
-      check(array(schema.required).includes('prompt') && array(schema.required).includes('output_path')
-        && object(schema.properties).reference_images, 'Enabled image tool lost its full argument schema.');
+      check(tool, 'Enabled image tool lost its schema.');
+      referenceDescription(tool);
     }
   }
   if (reload) {
@@ -392,13 +444,12 @@ async function waitForInventory(expected: readonly string[], registered: readonl
 }
 
 async function codeModeInventory(session: string, expected: readonly string[]): Promise<void> {
-  const { requests } = await runScenario(session, 'code-mode');
-  check(requests.length === 2, 'Code Mode discovery did not complete exactly one tool call.');
-  for (const request of requests) {
+  const scenario = await runScenario(session, 'code-mode');
+  const { result } = continuation(scenario);
+  for (const request of scenario.requests) {
     check(isDeepStrictEqual(registeredImageTools(request), expected.filter(name => name !== nativeTool)), 'Unexpected direct image schema with Code Mode enabled.');
   }
-  const result = array(requests[1]!.messages).map(object).findLast(message => message.role === 'tool');
-  check(result?.content === `image-catalog:${expected.includes(nativeTool) ? `tools.${nativeTool}` : ''}`, 'Code Mode search did not return the expected image catalog.');
+  check(result.content === `image-catalog:${expected.includes(nativeTool) ? `tools.${nativeTool}` : ''}`, 'Code Mode search did not return the expected image catalog.');
 }
 
 async function childInventory(parentID: string, expected: readonly string[]): Promise<void> {
@@ -424,7 +475,7 @@ try {
     $schema: 'https://opencode.ai/config.json',
     plugins: [
       '-opencode.provider.ollama', '-opencode.provider.lmstudio', '-opencode.provider.vllm',
-      { package: pathToFileURL(join(repository, 'tests/fixtures/network')).href, options: { origin, token: apiKey, account, nestedTarget: toolName, ...(mode === 'chatgpt' ? { oauthToken } : {}) } },
+      { package: pathToFileURL(join(repository, 'tests/fixtures/network')).href, options: { origin, token: apiKey, account, attachmentPNGs, nestedTarget: toolName, ...(mode === 'chatgpt' ? { oauthToken } : {}) } },
     ],
     model: `${providerID}/synthetic`,
     providers: {
@@ -433,7 +484,7 @@ try {
         settings: { baseURL: `${origin}/v1`, apiKey: 'synthetic-model-key', encoding: 'none', transport: 'http' },
         models: {
           synthetic: { capabilities: { tools: true, input: ['text', 'image'], output: ['text'] }, limit: { context: 100_000, output: 4096 } },
-          'synthetic-image': { type: 'image', capabilities: { tools: false, input: ['text', 'image'], output: ['image'] } },
+          'synthetic-image': { type: 'image', package: '@opencode/ai/providers/openai-compatible/images', capabilities: { tools: false, input: ['text', 'image'], output: ['image'] } },
         },
       },
     },
@@ -498,8 +549,16 @@ try {
   await waitForInventory([nativeTool]);
   stage = 'production plugin registration suppresses native image tool';
   const pluginEntry = { package: pathToFileURL(pluginDirectory).href, options: { defaultMode: 'off', apiKey, defaults: { moderation: 'low' } } };
-  await writeFile(configPath, JSON.stringify({ ...config, plugins: [...config.plugins, pluginEntry] }));
-  await waitForInventory([], customTools);
+  const nativeSession = await createSession();
+  const heldNative = await runScenario(nativeSession, 'stale-native', mode, async () => {
+    await writeFile(configPath, JSON.stringify({ ...config, plugins: [...config.plugins, pluginEntry] }));
+    await waitForInventory([], customTools);
+  });
+  const native = await toolState(nativeSession, nativeTool);
+  check(heldNative.requests.length === 2 && native.status === 'error' && String(object(native.error).message).includes('Native image generation is disabled'),
+    'The execute.before veto did not reject the captured native image call after activation.');
+  check(Number(backendAttempts) === 0, 'Captured native call reached an image backend.');
+  await absent('stale-native.png');
   suppressionRequired = true;
   plugins = array(object(await api('/api/plugin')).data).map(object);
   check(plugins.some(plugin => plugin.id === 'opencode-chatgpt-image' && object(plugin.state).status === 'active'
@@ -535,20 +594,22 @@ try {
   stage = 'off rejects a forged hidden call';
   await command(session, 'off');
   check(await inventory([], false, session), 'Disabling images retained an image schema.');
-  const forged = await runScenario(session, 'forged');
-  check(forged.requests.length >= 1 && Number(backendAttempts) === 0, 'A forged hidden image call reached the backend.');
+  await runScenario(session, 'forged');
+  check((await toolState(session)).status === 'error', 'A forged hidden image call was not rejected.');
+  check(Number(backendAttempts) === 0, 'A forged hidden image call reached the backend.');
   await absent('forged.png');
   for (const replacement of ['off', otherMode] as const) {
     stage = `captured ${mode} call is rejected after switching to ${replacement}`;
     await command(session, mode);
-    const stale = await runScenario(session, 'stale', mode, replacement);
-    const state = toolState(await context(session));
+    const stale = await runScenario(session, 'stale', mode, () => command(session, replacement, false));
+    const state = await toolState(session);
     check(stale.requests.length === 2 && state.status === 'error' && String(object(state.error).message).includes('No image request was submitted.'), 'Captured image call did not fail at the current-mode gate.');
     check(Number(backendAttempts) === 0, 'A stale image call reached an image backend.');
     await absent('stale.png');
   }
   stage = 'a forged call to the other registered tool cannot dispatch';
   await runScenario(session, 'forged', mode);
+  check((await toolState(session)).status === 'error', 'A forged cross-mode call was not rejected.');
   check(Number(backendAttempts) === 0, 'A forged cross-mode call reached an image backend.');
   await absent('forged.png');
   const nested = await createSession([{ action: nestedProbe, resource: '*', effect: 'allow' }, { action: toolName, resource: imageModel }]);
@@ -560,22 +621,38 @@ try {
     await command(nested, selection);
     const { requests } = await runScenario(nested, 'nested');
     check(requests.length === 2, 'Nested probe did not receive a tool result.');
-    const state = toolState(await context(nested), nestedProbe);
+    const state = await toolState(nested, nestedProbe);
     check(state.status === 'error' && String(object(state.error).message).includes(expectedError), 'Nested probe did not return the expected mode gate or model permission denial.');
     check(Number(backendAttempts) === 0, 'Rejected nested registry call reached an image backend.');
     await absent('nested.png');
   }
   await command(session, mode);
+  await writeFile(join(workspace, 'reference.png'), png);
+  for (const [operation, expectedError] of [
+    ['singular-reference', 'Unknown image'],
+    ['null-references', 'reference_images must contain'],
+    ['null-count', 'n must be an integer'],
+  ] as const) {
+    if (operation === 'null-count' && mode !== 'api') continue;
+    stage = `reject ${operation} before image dispatch`;
+    const scenario = await runScenario(session, operation);
+    const invalid = await toolState(session);
+    check(Number(backendAttempts) === 0, 'Silently repaired input reached an image backend.');
+    check(scenario.requests.length === 2 && invalid.status === 'error' && String(object(invalid.error).message).includes(expectedError),
+      'Invalid input did not reach the image tool validator intact.');
+    await absent(`${operation}.png`);
+  }
   for (const operation of ['generate', 'edit'] as const) {
     stage = `synthetic ${operation}`;
     const scenario = await runScenario(session, operation);
-    check(scenario.requests.length === 2, 'Expected one tool request and one continuation.');
-    const state = toolState(await context(session));
+    const { media } = continuation(scenario);
+    const state = await toolState(session);
     check(state.status === 'completed', 'Production image tool did not complete.');
     check((await readFile(join(workspace, `${operation}.png`))).equals(png), 'Production output does not match the synthetic PNG.');
     const file = array(state.content).map(object).find(item => item.type === 'file');
     check(file && typeof file.uri === 'string' && file.uri.startsWith('data:image/'), 'Image attachment did not survive host normalization.');
-    check(imageURLs(scenario.requests[1]!).includes(file.uri), 'Normalized image did not reach the immediate next model request.');
+    check(media?.role === 'user' && array(media.content).map(object).some(part => part.type === 'image_url' && object(part.image_url).url === file.uri),
+      'Normalized image did not follow its tool result in the immediate next model request.');
     const metadata = object(state.metadata);
     if (mode === 'chatgpt') check(metadata.effective_model === null, 'Production result claimed an effective model.');
     check(metadata.requested_model === imageModel, 'Requested model was not preserved.');
@@ -586,22 +663,23 @@ try {
     check(usage.input_tokens === 7 && usage.output_tokens === 11 && usage.total_tokens === 18
       && object(usage.input_tokens_details).image_tokens === 0 && object(usage.output_tokens_details).image_tokens === 11, 'Reported usage did not survive host storage.');
     check(!JSON.stringify(metadata).includes('synthetic-unverified-model'), 'Backend model label was treated as an effective identity.');
-    check(!hasCredential(state), 'Production result exposed a synthetic credential.');
   }
   check(events.length === 2 && events.every(event => event.mode === mode) && events[0]?.operation === 'generate' && events[1]?.operation === 'edit'
     && events[1]?.references === 3 && events[1]?.background === 'transparent', 'Generation/edit backend dispatch contract failed.');
   stage = 'reject another session attachment without fallback';
   await command(otherSession, mode);
   await runScenario(otherSession, 'foreign-attachment');
-  check(toolState(await context(otherSession)).status === 'error', 'Foreign attachment did not fail.');
+  const foreign = await toolState(otherSession);
+  check(foreign.status === 'error' && String(object(foreign.error).message).includes('Attachment is unavailable in this session'), 'Foreign attachment did not fail at session lookup.');
   check(Number(backendAttempts) === 2 && events.length === 2, 'Foreign attachment reached image backend.');
+  await absent('foreign-attachment.png');
   stage = 'cooperative cancellation during response body read';
   const cancelled = await createSession();
   await command(cancelled, mode);
   const beforeCancellation = backendAttempts;
   const cancellation = await runScenario(cancelled, 'cancel');
   await eventually(() => events.some(event => event.operation === 'cancelled'), 'Cancellation did not stop the response stream.');
-  const cancelledState = toolState(await context(cancelled));
+  const cancelledState = await toolState(cancelled);
   check(cancelledState.status === 'error' && String(object(cancelledState.error).message).includes('[cancelled; dispatch; ambiguous]'), 'Host did not persist the cooperative post-dispatch cancellation error.');
   check(cancellation.requests.length === 1 && backendAttempts === beforeCancellation + 1, 'Cancellation caused an unexpected continuation or backend attempt.');
   await absent('cancel.png');
@@ -622,21 +700,21 @@ try {
     const before: number = backendAttempts;
     await runScenario(denied, operation);
     check(backendAttempts === before, 'Permission denial reached the image backend.');
-    const state = toolState(await context(denied));
+    const state = await toolState(denied);
     check(state.status === 'error' && String(object(state.error).message).includes(`Permission denied: ${action}`), 'Host did not store the expected permission denial.');
     await absent(output);
   }
   stage = 'a mode switch does not abort or reroute an already running generation';
   const beforeRunning = backendAttempts;
-  const running = await runScenario(session, 'inflight', mode, otherMode);
-  check(running.requests.length === 2 && toolState(await context(session)).status === 'completed', 'Switching modes aborted the running generation.');
+  const running = await runScenario(session, 'inflight', mode, () => command(session, otherMode, false));
+  check(running.requests.length === 2 && (await toolState(session)).status === 'completed', 'Switching modes aborted the running generation.');
   check(backendAttempts === beforeRunning + 1 && events.at(-1)?.mode === mode, 'Running generation did not stay on its original route.');
   check((await readFile(join(workspace, 'inflight.png'))).equals(png), 'Running generation did not save its image after switching.');
   check(await inventory(visible(otherMode), false, session), 'Completing a running generation changed the new session mode.');
   stage = `same session dispatch after switching to ${otherMode}`;
   const beforeSwitch = backendAttempts;
   await runScenario(session, 'switched', otherMode);
-  const switched = toolState(await context(session), toolsByRoute[otherMode]);
+  const switched = await toolState(session, toolsByRoute[otherMode]);
   if (mode === 'chatgpt') {
     check(switched.status === 'completed' && backendAttempts === beforeSwitch + 1 && events.at(-1)?.mode === 'api'
       && (await readFile(join(workspace, 'switched.png'))).equals(png), 'The same session did not dispatch on the newly selected API transport.');
@@ -649,7 +727,7 @@ try {
   await command(session, mode);
   const beforeRejection = backendAttempts;
   await runScenario(session, 'rejected');
-  const rejected = toolState(await context(session));
+  const rejected = await toolState(session);
   check(rejected.status === 'error' && String(object(rejected.error).message).includes('remote_rejected; HTTP 400')
     && backendAttempts === beforeRejection + 1 && events.at(-1)?.mode === mode, 'Rejected request retried or switched image transports.');
   await absent('rejected.png');
@@ -657,7 +735,7 @@ try {
     for (const format of ['svg', 'gif'] as const) {
       stage = `synthetic ${format} output`;
       await runScenario(session, format);
-      check(toolState(await context(session)).status === 'completed', `${format} tool failed.`);
+      check((await toolState(session)).status === 'completed', `${format} tool failed.`);
       check((await readFile(join(workspace, `${format}.${format}`))).equals(format === 'svg' ? svgFixture : gifFixture), `${format} saved bytes differ.`);
     }
   }

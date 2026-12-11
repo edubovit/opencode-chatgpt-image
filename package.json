@@ -23,15 +23,12 @@
     "smoke:live": "node scripts/live-smoke.ts"
   },
   "dependencies": {
-    "@opencode/plugin": "2.4.3",
+    "@opencode/plugin": "2.5.1",
     "saxes": "6.0.0"
   },
-  "overrides": {
-    "cross-spawn@7": "7.1.2"
-  },
   "devDependencies": {
-    "@opencode/ai": "2.4.3",
-    "@types/node": "24.19.4",
+    "@opencode/ai": "2.5.1",
+    "@types/node": "24.19.5",
     "effect": "4.1.0",
     "typescript": "7.0.2"
   },

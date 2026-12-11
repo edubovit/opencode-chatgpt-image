@@ -4,6 +4,7 @@ import { dirname, extname, isAbsolute, join, parse, relative, resolve, sep } fro
 
 const referenceLimit = 10 * 1024 * 1024;
 const pngSignature = Buffer.from("89504e470d0a1a0a", "hex");
+const pendingOutputs = new Set<string>();
 
 function within(directory: string, path: string): boolean {
   const difference = relative(directory, path);
@@ -17,6 +18,7 @@ function assertWithin(directory: string, path: string): void {
 function validateInput(input: string): string {
   if (!input.trim()) throw new Error("Image path must not be empty");
   if (input.includes("\0")) throw new Error("Image path must not contain NUL characters");
+  if (/^~(?:[/\\]|$)/.test(input)) throw new Error("Home shorthand is not supported. Use an absolute path or a path relative to the session Location.");
   if (/^[/\\]{2}[?.][/\\]/.test(input) || /^[a-z]:(?![/\\])/i.test(input)) {
     throw new Error(`Unsupported image path: ${input}`);
   }
@@ -65,6 +67,29 @@ export async function resolveOutputPath(directory: string, input: string, format
   return target;
 }
 
+// Claim the entire batch before awaiting the final preflight. Exclusive writes still protect against other processes.
+export async function reserveOutputs(directory: string, requested: readonly string[], approved: readonly string[], format = "png") {
+  for (const pending of pendingOutputs) {
+    if (approved.some(path => within(pending, path) || within(path, pending))) {
+      throw new Error("Image generation for a conflicting output is already in progress. No new request was submitted.");
+    }
+  }
+  for (const path of approved) pendingOutputs.add(path);
+  const release = () => {
+    for (const path of approved) pendingOutputs.delete(path);
+  };
+  try {
+    const current = await Promise.all(requested.map(path => resolveOutputPath(directory, path, format)));
+    if (current.some((path, i) => path !== approved[i])) {
+      throw new Error("Output path changed after approval. No image request was submitted.");
+    }
+    return release;
+  } catch (error) {
+    release();
+    throw error;
+  }
+}
+
 export async function resolveReferencePath(directory: string, input: string, allowExternalReferences = false): Promise<string> {
   if (/^[/\\]{2}/.test(input)) throw new Error("Network reference paths are not supported");
   const { root, path } = await sessionPath(directory, input, allowExternalReferences);
@@ -74,13 +99,30 @@ export async function resolveReferencePath(directory: string, input: string, all
   return canonical;
 }
 
-export function imageType(bytes: Buffer): string | undefined {
-  if (bytes.length >= 57 && bytes.subarray(0, 8).equals(pngSignature) &&
-      bytes.readUInt32BE(8) === 13 && bytes.toString("latin1", 12, 16) === "IHDR" &&
-      bytes.readUInt32BE(16) > 0 && bytes.readUInt32BE(20) > 0 &&
-      bytes.subarray(-12, -4).equals(Buffer.from("0000000049454e44", "hex"))) {
-    return "image/png";
+export function validPng(bytes: Buffer): boolean {
+  if (bytes.length < 57 || !bytes.subarray(0, 8).equals(pngSignature)
+    || bytes.readUInt32BE(8) !== 13 || bytes.toString("latin1", 12, 16) !== "IHDR") return false;
+  const width = bytes.readUInt32BE(16);
+  const height = bytes.readUInt32BE(20);
+  const depths: Record<number, readonly number[]> = { 0: [1, 2, 4, 8, 16], 2: [8, 16], 3: [1, 2, 4, 8], 4: [8, 16], 6: [8, 16] };
+  if (!width || !height || width > 0x7fffffff || height > 0x7fffffff
+    || !depths[bytes[25]!]?.includes(bytes[24]!)
+    || bytes[26] !== 0 || bytes[27] !== 0 || bytes[28]! > 1) return false;
+  let offset = 33;
+  let hasData = false;
+  while (offset + 12 <= bytes.length) {
+    const length = bytes.readUInt32BE(offset);
+    const type = bytes.toString("latin1", offset + 4, offset + 8);
+    if (length > bytes.length - offset - 12 || type === "IHDR") return false;
+    offset += length + 12;
+    if (type === "IDAT" && length > 0) hasData = true;
+    if (type === "IEND") return length === 0 && offset === bytes.length && hasData;
   }
+  return false;
+}
+
+export function imageType(bytes: Buffer): string | undefined {
+  if (validPng(bytes)) return "image/png";
   if (bytes.length >= 12 && bytes[0] === 0xff && bytes[1] === 0xd8 && bytes[2] === 0xff &&
       bytes[bytes.length - 2] === 0xff && bytes[bytes.length - 1] === 0xd9) {
     return "image/jpeg";

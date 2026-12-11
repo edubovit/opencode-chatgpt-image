@@ -1,5 +1,6 @@
 import { Buffer } from 'node:buffer';
 import { randomUUID } from 'node:crypto';
+import { validPng } from './files.ts';
 import { ImageRequestError, imageCancellation, imageResponseMetadata, imageStatusError } from './image-response.ts';
 import type { ImageErrorCategory, ImageErrorPhase, ImageResponseMetadata } from './image-response.ts';
 
@@ -20,7 +21,6 @@ export type ImageResult = {
 const MODEL = 'gpt-image-2';
 const MAX_IMAGE_BYTES = 32 * 1024 * 1024;
 const MAX_BODY_BYTES = 48 * 1024 * 1024;
-const PNG_SIGNATURE = Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]);
 
 class ImageError extends ImageRequestError {
   constructor(message: string, category: ImageErrorCategory = 'invalid_response', phase: ImageErrorPhase = 'response') {
@@ -96,32 +96,6 @@ function base64Size(value: string, phase: ImageErrorPhase = 'response'): number 
   return value.length / 4 * 3 - padding;
 }
 
-function validatePng(bytes: Buffer): void {
-  const invalid = () => new ImageError('Codex returned an invalid or truncated PNG image.');
-  if (bytes.length < 45 || !bytes.subarray(0, 8).equals(PNG_SIGNATURE)
-    || bytes.readUInt32BE(8) !== 13 || bytes.toString('ascii', 12, 16) !== 'IHDR') {
-    throw invalid();
-  }
-  const width = bytes.readUInt32BE(16);
-  const height = bytes.readUInt32BE(20);
-  if (!width || !height || width > 0x7fffffff || height > 0x7fffffff) throw invalid();
-
-  let offset = 33;
-  let hasImageData = false;
-  while (offset + 12 <= bytes.length) {
-    const length = bytes.readUInt32BE(offset);
-    const type = bytes.toString('ascii', offset + 4, offset + 8);
-    if (length > bytes.length - offset - 12) throw invalid();
-    offset += length + 12;
-    if (type === 'IDAT' && length > 0) hasImageData = true;
-    if (type === 'IEND') {
-      if (length === 0 && offset === bytes.length && hasImageData) return;
-      throw invalid();
-    }
-  }
-  throw invalid();
-}
-
 function responseImage(body: string): ImageResult {
   let value: unknown;
   try {
@@ -137,7 +111,7 @@ function responseImage(body: string): ImageResult {
     throw new ImageError('Codex image exceeds the 32 MiB limit.', 'response_limit');
   }
   const bytes = Buffer.from(encoded, 'base64');
-  validatePng(bytes);
+  if (!validPng(bytes)) throw new ImageError('Codex returned an invalid or truncated PNG image.');
   return { bytes, requestedModel: MODEL, effectiveModel: null, ...imageResponseMetadata(value) };
 }
 

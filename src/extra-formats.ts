@@ -31,7 +31,7 @@ export function validSvg(bytes: Buffer): boolean {
 }
 
 export function validGif(bytes: Buffer): boolean {
-  if (bytes.length < 14 || !["GIF87a", "GIF89a"].includes(bytes.toString("ascii", 0, 6))) return false
+  if (bytes.length < 14 || !["GIF87a", "GIF89a"].includes(bytes.toString("latin1", 0, 6))) return false
   const width = bytes.readUInt16LE(6), height = bytes.readUInt16LE(8)
   if (!width || !height || width > 3840 || height > 3840) return false
   let offset = 13 + (bytes[10]! & 128 ? 3 * 2 ** ((bytes[10]! & 7) + 1) : 0)

@@ -44,7 +44,8 @@ function isToggleStatus(value: Record<string, unknown>): value is ToggleStatus {
 
 export function subscribeImageToggle(context: Plugin.Context): () => void {
   let disposed = false
-  const unsubscribe = context.client.rpc(ImageToggleRpc).events.on("status", event => {
+  // The TUI reconnects its event bus; a direct RPC listener ends with the stream.
+  const unsubscribe = context.data.on(`rpc.${ImageToggleRpc.id}.status`, event => {
     const status = event.data
     if (disposed || !isToggleStatus(status)) return
     const route = context.ui.router.current()

@@ -9,7 +9,14 @@ import { parseAttachment, readAttachment, type AttachmentMessages } from "./atta
 
 export type Reference =
   | NonNullable<ReturnType<typeof parseAttachment>>
-  | { readonly kind: "file"; readonly path: string; readonly directory: string; readonly external: boolean; readonly resources: string[] }
+  | {
+      readonly kind: "file";
+      readonly path: string;
+      readonly directory: string;
+      readonly external: boolean;
+      readonly externalResources: string[];
+      readonly resources: string[];
+    }
   | { readonly kind: "https"; readonly url: string };
 
 type Authorize = (action: string, resources: string[], save?: string[]) => Promise<void>;
@@ -69,11 +76,13 @@ function within(directory: string, path: string) {
 }
 
 const slash = (path: string) => path.replaceAll("\\", "/");
+const lexicalPath = (directory: string, source: string) => resolve(directory, source.replaceAll("\\", sep));
+const parentGlob = (path: string) => slash(join(dirname(path), "*"));
 
 export function fileResources(directory: string, worktree: string, root: string, source: string, path: string): string[] {
   const resource = (base: string, target: string) => within(base, target) || (worktree !== parse(worktree).root && within(worktree, target))
     ? slash(relative(base, target) || ".") : slash(target);
-  const lexical = resolve(directory, source.replaceAll("\\", sep));
+  const lexical = lexicalPath(directory, source);
   return [...new Set([resource(directory, lexical), resource(root, path), slash(path)])];
 }
 
@@ -89,7 +98,15 @@ export async function prepareReference(directory: string, source: string, allowE
   }
   const root = await realpath(directory);
   const path = await resolveReferencePath(directory, source, allowExternalReferences);
-  return { kind: "file", path, directory: root, external: !within(root, path), resources: fileResources(directory, worktree, root, source, path) };
+  const lexical = lexicalPath(directory, source);
+  const external = !within(root, path);
+  const externalResources = new Set<string>();
+  if (!within(directory, lexical) && !within(root, lexical)) externalResources.add(parentGlob(lexical));
+  if (external) externalResources.add(parentGlob(path));
+  return {
+    kind: "file", path, directory: root, external, externalResources: [...externalResources],
+    resources: fileResources(directory, worktree, root, source, path),
+  };
 }
 
 function abortable<T>(signal: AbortSignal, operation: () => Promise<T>): Promise<T> {
@@ -172,8 +189,12 @@ export async function readReference(reference: Reference, signal: AbortSignal, l
   }
   if (reference.kind === "file") {
     signal.throwIfAborted();
-    if (reference.external) await abortable(signal, () => authorize("external_directory", [join(dirname(reference.path), "*").replaceAll("\\", "/")]));
-    await abortable(signal, () => authorize("read", reference.resources, fileSave([reference.path])));
+    const readSave = fileSave([reference.path]);
+    if (reference.externalResources.length) {
+      const directorySave = reference.external && readSave.length ? [parentGlob(reference.path)] : [];
+      await abortable(signal, () => authorize("external_directory", reference.externalResources, directorySave));
+    }
+    await abortable(signal, () => authorize("read", reference.resources, readSave));
     const current = await resolveReferencePath(reference.directory, reference.path, reference.external);
     if (current !== reference.path) throw new Error("Reference image path changed after permission approval");
     const image = await readReferenceFile(current, signal, limit, current);
