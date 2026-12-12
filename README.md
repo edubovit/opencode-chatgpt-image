@@ -1,59 +1,49 @@
 # OpenCode ChatGPT Image
 
-Generate and edit images in OpenCode using either your ChatGPT subscription or the paid OpenAI Images API. Images are saved locally and returned as image attachments for native TUI previews.
+Generate and edit images in an OpenCode session. Choose **ChatGPT subscription**, **paid OpenAI API**, or **off**. The plugin saves new files in the session directory and returns them as attachments. It never switches billing routes or retries a request automatically.
+
+| | ChatGPT subscription | OpenAI Images API |
+| --- | --- | --- |
+| Select in the session | `/images chatgpt` | `/images api` |
+| Agent tool | `chatgpt_image` | `openai_image` |
+| Requires | Active legacy Codex login | Configured API key |
+| Output per call | One PNG | 1–10 PNG, JPEG, WebP or animated GIF files, or one static SVG |
+| Reference images | Up to 5, at most 10 MiB each | Up to 16, each under 50 MB |
+| Controls | Prompt and background | [Model, size, quality, overlays and more](#api-controls) |
 
 ## Install
 
-Targets OpenCode 2.5.1. Use Node.js 24+ and npm for this checkout:
+This checkout targets **OpenCode 2.5.1**. With Node.js 24+ and npm installed, run:
 
 ```sh
+git clone https://github.com/edubovit/opencode-chatgpt-image.git
+cd opencode-chatgpt-image
 npm ci --ignore-scripts
 ```
 
-On Windows PowerShell, use `npm.cmd` if execution policy blocks `npm.ps1`.
+In PowerShell, use `npm.cmd` if your execution policy blocks `npm.ps1`.
 
-The repository deliberately contains no `opencode.json`. Register the checkout **once**, in your global OpenCode configuration or the consuming project's configuration. Preserve other plugin entries and permission rules. Relative paths below assume a sibling checkout and resolve from the configuration file. Valid configuration changes reload automatically.
+Choose **one** example below. Merge it into your global or project `opencode.json` or `opencode.jsonc`, keeping other plugins and permissions. Register the checkout only once. The sample path assumes the plugin is a sibling of the directory containing the config file. Adjust it to point to the checkout directory. OpenCode reloads configuration changes automatically.
 
-## Select a mode for this session
+### Subscription only
 
-| Command | Tool available to the agent | Billing |
-| --- | --- | --- |
-| `/images chatgpt` | `chatgpt_image` — uses the active Codex login | ChatGPT subscription allowance |
-| `/images api` | `openai_image` — requires a configured `apiKey` | Paid OpenAI API |
-| `/images off` | Neither image tool | No new image calls |
-| `/images status` or `/images` | Report the current and default modes; no change | None |
-
-`options.defaultMode` sets the starting mode: `"chatgpt"` (the default if omitted), `"api"`, or `"off"`. Each session has its own selection at the current OpenCode Location. New and child sessions use the configured default; reloading the plugin resets overrides. After moving a session, check `/images status`: the destination uses its own default or a previous selection for that session.
-
-Switching modes does not generate an image, change permissions, or erase history. A call already executing, including one waiting for approval, stays on its original billing route unless cancelled. Calls never fall back to the other backend.
-
-While drafting a prompt, press **Ctrl+P** and choose **Use ChatGPT subscription**, **Use paid OpenAI API**, **Disable image tools**, or **Image tools status** under **Images**. These actions preserve the draft. The TUI shows a session-local status notification; it does not insert a message or invoke a model.
-
-**Upgrading:** remove both `mode` and `enabledByDefault` from the plugin options. If you previously used `enabledByDefault: false`, set `"defaultMode": "off"`; otherwise use your former mode. Keep `apiKey` if you want `/images api` available. Old options are rejected, not silently mapped to a billing route. Use an explicit mode instead of `/images on`.
-
-While loaded, the plugin suppresses OpenCode's native `generate_image`, including in Code Mode, even with invalid configuration or `/images off`. To keep it disabled if the plugin fails to load or is removed, add `"-opencode.tool.image-generate"` to your existing `plugins` array. This does not disable providers, authentication, image reading, or previews.
-
-### ChatGPT subscription
+In `/connect`, choose **OpenAI** and sign in with **Codex browser (legacy)** or **Codex device code (legacy)**. OpenCode manages the login and refreshes it. Shared identities, the newer **Sign in with ChatGPT** plan-sharing login, and API keys do not work on this route.
 
 ```json
 {
   "$schema": "https://opencode.ai/config.json",
-  "plugins": [
-    "../opencode-chatgpt-image"
-  ],
+  "plugins": ["../opencode-chatgpt-image"],
   "permissions": [
     { "action": "chatgpt_image", "resource": "*", "effect": "ask" }
   ]
 }
 ```
 
-Use `/connect` → **OpenAI** → **Codex browser (legacy)** or **Codex device code (legacy)**. OpenCode owns credential storage and refresh. Shared identities, **Sign in with ChatGPT** plan-sharing and API keys cannot be used for this route. The plugin checks the active account before submission and never searches inactive accounts for an alternative.
+This starts each session in `chatgpt` mode. Images consume your Codex allowance. This unofficial integration uses a private backend that can change. It chooses the effective model, size and quality. Describe the aspect ratio and style in your prompt; you cannot select Sunburst or Flare here.
 
-This is an unofficial integration with the private Codex backend. It can change without notice. The backend controls the image model, dimensions and quality; the plugin does not claim Flare/Sunburst selection or exact sizes. Generations consume your Codex allowance.
+### Enable the paid API
 
-### Enable the paid API as a session choice
-
-**API usage is billed separately from your ChatGPT subscription. The default 4K/max request favors quality, not cost. OpenAI describes resolutions above 3,686,400 pixels as experimental.**
+**API requests are billed separately from ChatGPT.** The built-in API defaults request 4K at maximum quality. To start with images off and choose the billing route each time, set `OPENAI_API_KEY` in the OpenCode server environment and use:
 
 ```json
 {
@@ -79,108 +69,99 @@ This is an unofficial integration with the private Codex backend. It can change 
 }
 ```
 
-This example starts sessions with images off. Use `/images api` to select the paid route, or set `"defaultMode": "api"` to start there. Set `OPENAI_API_KEY` in the server environment so OpenCode can expand the placeholder. The plugin does not discover keys itself. A literal `options.apiKey` works, but do not commit it.
+OpenCode expands the environment placeholder. The plugin uses only `options.apiKey` for API calls. Keep literal keys out of version control. You can use the paid route without a Codex login.
 
-If no usable key is configured, `/images api` fails and leaves the current mode unchanged. Configuring `"defaultMode": "api"` **requires** a usable key at setup: otherwise both tools are disabled until the configuration is corrected. Selecting `chatgpt` does not check or change accounts; the host's Codex login is resolved only when the tool runs.
-
-`options.defaults` accepts the API tool's generation parameters listed below. Caller arguments override these defaults; file paths and prompts are supplied per call. Configured `user` and `safety_identifier` values are sent to the Images API, not advertised to the chat model. In `chatgpt` mode, API defaults do not affect its limited tool.
-
-Callers can pass `null` to clear optional configured `output_compression`, `moderation`, `input_fidelity`, `safety_identifier`, or `user` values. For example, clear `moderation` for editing or clear JPEG compression when changing output to PNG. Null is removed locally, not sent to OpenAI.
-
-## Use
-
-> Use chatgpt_image to generate a square blue ceramic cup. Save it to output/cup.png.
-
-> Use openai_image to create a poster at the configured quality. Save it to output/poster.png, but override orientation to vertical.
-
-> Use openai_image to change only the cup color to red, using output/cup.png as a reference. Save it to output/red-cup.png.
-
-Both tools require `prompt` (1–32,000 characters) and `output_path`. Use absolute paths or paths relative to the session's **server-local Location directory**. The tools do not follow `cd` or paired machines and reject `~/` shorthand and workspace connectors. Output paths must stay inside the Location directory, including resolved symbolic links. Existing outputs are never overwritten. Generation stays in the foreground and returns image attachments directly.
-
-Use the exact argument names. In particular, `reference_images` is an array. A typo such as `reference_image`, a null reference list or an invalid count stops the call before submission instead of silently generating from text or using a default batch size.
-
-### Reference inputs
-
-References accept local PNG/JPEG/WebP paths or public HTTPS image URLs. Each URL and redirect requires `webfetch` permission. A URL containing a query or wildcard is checked in full but is not offered as a saved approval. Downloads enforce byte and time limits and never forward OpenAI credentials. HTTP, URL credentials, private-network destinations, and unsafe redirects are rejected.
-
-Local references outside the session directory are enabled by default, subject to `external_directory` and `read` permissions. Set `"allowExternalReferences": false` in the plugin's `options` to restrict local inputs to the session directory. This does not permit outside output paths. Masks and markup accept the same source forms, but must be PNG.
-
-### Attached images
-
-Attach or paste images into your message and describe how to use them. You do not need to save them in the project. With image tools enabled, the agent receives a compact list of attachment handles and can pass selected images directly to generation/editing. Attachments require `read` approval and count toward the same image-count and byte limits as file references.
-
-For example: “Use the attached portraits to preserve my identity. Create five anime-style variations, keeping my glasses and hair.” In API mode the agent can use `n: 5` for variations of one prompt; distinct scene instructions need separate calls. Tool guidance tells the agent to select relevant references, state each image's role, and distinguish what to preserve from what to change.
-
-Handles identify a source message and file slot, not a global `[Image 1]` label. The `reference_images` field lists up to 32 recent supported images matched to user messages in the current request. Repeated mentions can be deduplicated without renumbering the stored files. Drafts, stashes, other sessions, and attachments no longer in active context are not available. Missing references cause an error; reattach them if needed. PNG attachments can also serve as API masks or markup overlays. Attachment uploads use the bytes OpenCode stored, which it may have resized. They do not depend on `allowExternalReferences` or reopen the original source path or URL.
-
-### `chatgpt_image` arguments
-
-| Argument | Meaning |
+| Plugin option | Behavior |
 | --- | --- |
-| `prompt`, `output_path` | Required. Output must be a new `.png`. Put desired aspect ratio/style in the prompt. |
-| `reference_images` | Up to five session attachment handles, local paths or HTTPS PNG/JPEG/WebP images, 10 MiB each. References select editing. |
-| `background` | `opaque` (default) or `transparent`. |
+| `defaultMode` | `chatgpt` if omitted. Also accepts `api` or `off`. |
+| `apiKey` | Enables `/images api` in any starting mode. If missing or unusable, that command leaves the current mode unchanged. Required at setup for `defaultMode: "api"`. |
+| `defaults` | [API controls](#api-controls) to apply when omitted from a call. Never applies to the subscription tool. |
+| `allowExternalReferences` | `true` by default. Set to `false` to limit local inputs to the session directory. |
 
-One PNG per call. Combined encoded request limit: 48 MiB.
+Invalid configuration disables both tools and `/images` until corrected. **Upgrading from the old options?** Remove `mode` and `enabledByDefault`. Use `defaultMode: "off"` if you previously disabled images by default; otherwise set `defaultMode` to your previous mode. Replace `/images on` with an explicit billing choice.
 
-### `openai_image` arguments and defaults
+## Use in a session
 
-Omitted arguments inherit configured defaults; omission does not clear a value. **Any reference image selects editing**, including identity/style photos for a new composition. Pass `"moderation": null` with references to clear generation-only defaults. `"auto"` is not equivalent to null. For other incompatible optional defaults, pass null as described below; core controls such as model, size and quality require compatible explicit values.
+1. Run `/images status` (or `/images`) to see the current and default modes. Run `/images chatgpt`, `/images api`, or `/images off` to change this session.
+2. Ask for the image and give it a **new output path**. For example:
 
-| Argument | Default / supported values |
+   > Create a square illustration of a blue ceramic cup on ivory paper. Save it to `output/cup.png`.
+
+   > Use `output/cup.png` as the first reference. Change only the blue glaze to red. Preserve the handle, lighting and framing. Save it to `output/red-cup.png`.
+
+3. Review any permission prompts. The tool runs in the foreground. Enable **Transcript images** in the TUI settings to see thumbnails.
+
+In an existing session, **Ctrl+P → Images** offers **Use ChatGPT subscription**, **Use paid OpenAI API**, **Disable image tools**, and **Image tools status** without submitting or clearing a draft. Status notifications are live and do not add chat messages.
+
+Switching affects new calls. A call already executing, even one waiting for approval, stays on its original route. Use OpenCode's stop action to cancel. New and child sessions start with the configured default. Reloading the plugin clears overrides. After moving a session, check `/images status`: the destination Location may have its own previous selection.
+
+While loaded, the plugin hides the native `generate_image` tool, including in Code Mode, even when off or misconfigured. To keep the native generator disabled if the plugin is removed or fails to load, add `"-opencode.tool.image-generate"` to the existing `plugins` array.
+
+### Files and references
+
+Both tools require `prompt` (1–32,000 characters) and `output_path`. Use absolute paths or paths relative to the session's **server-local Location directory**. The tools do not follow `cd`, `~/`, paired machines or workspace connectors. Outputs must stay inside that directory, including through symbolic links. Existing files are never overwritten.
+
+Any nonempty `reference_images` array selects editing, even if the references supply only identity or style. Mix these sources in the order you want:
+
+- **Chat attachments:** Paste or attach PNG, JPEG or WebP images to a message. The agent can use exact `attachment:` handles from the tool's `reference_images` description. It lists up to 32 recent matches from the active request. Handles refer to stored message/file slots, not `[Image N]` labels. OpenCode may resize uploads. Reattach missing images; drafts, stashes, other sessions and compacted-away files are unavailable.
+- **Local files:** Use PNG, JPEG or WebP paths. External files require `allowExternalReferences` and additional permission. This option does not change where outputs can be saved.
+- **Public HTTPS URLs:** Each URL and redirect needs `webfetch` permission. Downloads reject credentials, HTTP, private addresses and unsafe redirects. Query strings and wildcard URLs are checked in full but are not proposed as saved approvals.
+
+For revisions, start with the latest accepted raster result. Identify the role of each additional image by upload order and say what to preserve. For example: “Use image 1 for the portrait, image 2 for the lighting. Keep my glasses and hair. Make five variations of the same scene.” API `n` produces variations of **one** prompt. Use separate calls for distinct scenes.
+
+The subscription tool has one more argument: `background` (`opaque` by default, or `transparent`). Its encoded request must fit in 48 MiB.
+
+## API controls
+
+Pass these per call or under `options.defaults`. Omitting a field inherits its configured value. **With any references, pass `"moderation": null`** to clear a generation-only default. `"auto"` still supplies a value. The plugin removes explicit nulls locally for the optional fields below. It rejects incompatible settings before submission.
+
+| Control | Default and choices |
 | --- | --- |
-| `model` | `gpt-image-2.6-sunburst`; also 2.6 Flare, 2.5 Sunburst/Flare and their dated snapshots, `gpt-image-2`, `gpt-image-1.5`, `gpt-image-1-mini`. |
-| `quality` | `max`; `auto`, `low`, `medium`, `high`, `xhigh`, `max`. `xhigh`/`max` require 2.5 or 2.6. |
-| `size` | `3840x2160` (horizontal); `auto` or `WIDTHxHEIGHT`, validated for the selected model. |
-| `orientation` | Inferred from size; `auto`, `horizontal`, `vertical`, `square`. This is a convenience, not an API field. |
-| `background` | `auto`; also `opaque`, `transparent`, subject to model/format support. |
-| `n` | `1`; 1–10 outputs. Further files add `-2`, `-3`, etc. before the extension. |
-| `output_format` | `png`; also `jpeg`, `webp`, `svg`, `gif`. SVG/GIF require 2.6 and no reference images. Output extension must match (`.jpg` or `.jpeg` for JPEG). |
-| `complexity` | Unset (API default `high`); 2.6 only: `low`, `medium`, `high`. Use low for focused edits, higher for complex layouts. Separate from quality. |
-| `svg_model` | Required for SVG: authoring language model, for example `gpt-6-astra`. Additional authoring charges and model permission apply. No implicit default. |
-| `frame_count` | GIF only; 2–64. Unset uses API default 9. |
-| `frame_duration_ms` | GIF only; 20–2000, rounded to nearest 10 ms. Unset uses API default 200. |
-| `output_compression` | Unset; 0–100 for JPEG/WebP only. |
-| `moderation` | Unset; `auto` or `low`, generation only. Not verified for multipart editing. |
-| `safety_identifier` | Optional privacy-preserving end-user identifier, at most 128 characters. |
-| `user` | Optional legacy end-user identifier. Prefer `safety_identifier`. |
-| `input_fidelity` | Editing only: `high`/`low` on 1.5, `low` on mini. Rejected for 2/2.5/2.6, where support is absent or unverified. |
-| `reference_images` | Up to 16 session attachment handles, local paths or HTTPS PNG/JPEG/WebP images, each less than 50,000,000 bytes. |
-| `mask` | Optional PNG mask under 4,000,000 bytes; transparent pixels select edit regions in the first reference. |
-| `markup` | Optional separate transparent PNG annotation overlay for 2.5/2.6 edits, under 50,000,000 bytes. Do not flatten it onto the source. Exclusive with `mask`. |
+| `model` | `gpt-image-2.6-sunburst`. Also `gpt-image-2.6-flare`, both 2.5 variants and their `-2026-09-08` snapshots, `gpt-image-2`, `gpt-image-1.5`, `gpt-image-1-mini`. |
+| `quality` | `max`. Also `auto`, `low`, `medium`, `high`, `xhigh`. `xhigh` and `max` require 2.5 or 2.6. |
+| `size` | `3840x2160`. Use `auto` or `WIDTHxHEIGHT` within the limits below. |
+| `orientation` | `auto` preserves the size. `horizontal` and `vertical` swap edges as needed; `square` uses the shorter edge. A caller's explicit `size` takes precedence over configured orientation unless the caller also sets `orientation`. A fixed orientation requires concrete dimensions. |
+| `background` | `auto`, `opaque` or `transparent`. JPEG cannot be transparent. |
+| `n` | `1`, range 1–10. The first file uses `output_path`; subsequent files add `-2`, `-3`, etc. before the extension. |
+| `output_format` | `png`, `jpeg`, `webp`, `svg` or `gif`. Match the extension; JPEG permits `.jpg` or `.jpeg`. |
 
-Masks/markup require reference images and must match the first reference's dimensions; the API validates overlay dimensions and transparency. Combined uploads are limited to 200 MiB.
+For 2/2.5/2.6 raster images, both edges must be multiples of 16, at most 3840. Aspect ratio is at most 3:1 and area is 655,360–8,294,400 pixels. Above 3,686,400 pixels is experimental. Older models require `auto`, `1024x1024`, `1536x1024` or `1024x1536`. Override both size and quality when necessary; the plugin never silently downgrades them.
 
-Inspect edited images before accepting them. A successful response does not guarantee that masks were followed or unselected pixels preserved. Mask artifacts are not corrected by silently inverting the mask or retrying. Markup is an alternative for describing a localized change, not a guarantee of exact pixel preservation.
+| Optional control (clear with `null`) | When to use it |
+| --- | --- |
+| `complexity` | 2.6 planning effort: `low` for focused edits, `medium` or `high` for complex layouts. The API defaults to `high`. Independent of rendering quality. |
+| `output_compression` | JPEG/WebP only, 0–100. |
+| `moderation` | Generation only, `auto` or `low`. |
+| `input_fidelity` | Edits only: `high` or `low` on 1.5, `low` on Mini. |
+| `safety_identifier`, `user` | Prefer a privacy-preserving `safety_identifier` (up to 128 characters) over legacy `user`. Configured values go to the Images API and are hidden from the chat model. |
+| `svg_model` | Required for SVG only. Authoring model ID, e.g. `gpt-6-astra`. |
+| `frame_count` | GIF only, 2–64 frames. API default 9. |
+| `frame_duration_ms` | GIF only, 20–2000 ms rounded to the nearest 10 ms. API default 200 ms. |
 
-For localized 2.6 edits, prefer markup when an alpha mask is not specifically required. Native mask requests can return a black-filled edit region despite valid PNG/alpha input. Changing request encoding or increasing quality is not a dependable remedy. Native masks remain available; the plugin does not automatically convert them to markup, change models, or retry. The agent must explain a bad result rather than presenting HTTP success as a successful edit.
+### Edit part of an image
 
-An explicit `defaults.model` overrides the built-in default; remove it or set `gpt-image-2.6-sunburst` to use 2.6. Model-specific permission rules must also allow the selected model. Subscription mode retains its backend-managed model and does not select Sunburst by name.
+Supply **one** of these PNG inputs per call using a handle, path or HTTPS URL. Match the first reference's dimensions after orientation. The API checks alignment and transparency. Total API uploads and parameters must fit in 200 MiB.
 
-For iterative edits, use the latest accepted raster output first and add original identity/product references when needed. Describe the requested change and what must remain unchanged. The tool gives the agent this guidance; improved consistency is not a guarantee of exact preservation.
+- `markup`: a separate transparent annotation layer under 50 MB, for 2.5 or 2.6. Prefer it for localized 2.6 edits when an alpha mask is unnecessary.
+- `mask`: a PNG under 4 MB. Transparent pixels select the edit region. On 2.6, even a valid mask can produce a black-filled region. Inspect the result. The plugin never inverts masks, converts them to markup or retries a bad edit.
 
-SVG and animated GIF are generation-only: no references, masks or markup, and no compression control. SVG requires `n: 1` and `svg_model: "gpt-6-astra"` (or another API-supported authoring model). SVG uses two billable models; `openai_image` permission must allow both the image model and the authoring model. For GIF, describe the motion and loop and explicitly choose `size: "auto"` unless you intend fixed frame dimensions; the configured 4K size otherwise still applies. Frame count, dimensions and `n` share an API-enforced pixel budget whose numeric limit is not published in the guide. Reduce them if rejected; the plugin does not retry automatically. Frame dimensions use multiples of 16 with a conservative 3840-pixel edge cap. The raster minimum pixel area does not apply to GIF frames.
+Neither method guarantees exact pixel preservation.
 
-SVG output is restricted to static shapes, paths, text, groups, gradients, clipping, masks and patterns with presentation attributes. Scripts, embedded raster images, external resources, stylesheets/inline style, entity declarations and unsupported elements are rejected, not silently stripped. A rejected response may still be billed. SVG/GIF files are saved and returned as attachments, but previews, animation and model-side viewing depend on OpenCode and the selected model. Neither format is accepted as an edit reference.
+### SVG and animated GIF
 
-All new controls work in configured `defaults` or per call. Use `null` to clear inherited `complexity`, `frame_count`, `frame_duration_ms` or `svg_model` when changing models/formats. No complexity setting is forced automatically. Request errors expose allowlisted parameter names and API codes when available, never raw provider messages. A rejected request needs correction; a timeout or server failure has an unknown outcome and must not be retried automatically.
+Both require 2.6 generation without references, masks, markup or compression. Neither is an edit input.
 
-Horizontal/vertical orientation swaps dimensions when needed; square uses the shorter edge. An explicit caller `size` takes precedence over a configured orientation unless the caller also supplies `orientation`. `size: "auto"` cannot be combined with a fixed orientation.
+- **SVG:** Set `n: 1` and `svg_model`. Both the image and authoring model incur charges and require model permission. The plugin accepts a static SVG subset and rejects scripts, external resources, embedded raster images, styles and unsupported XML. A rejected result may still be billed.
+- **GIF:** Describe motion and looping. Set `size: "auto"` unless you want explicit frame dimensions; the 4K default otherwise applies. Fixed edges must be multiples of 16 and at most 3840. The API limits the combined pixels across dimensions, frames and `n`.
 
-The plugin uses the same conservative size validation for 2/2.5/2.6: dimensions must be divisible by 16, no edge may exceed 3840, aspect ratio must be at most 3:1, and pixel count must be 655,360–8,294,400. Older models accept only `auto`, `1024x1024`, `1536x1024`, or `1024x1536`. Switching to an older model may also require overriding the default quality and size; incompatible defaults are rejected, not silently downgraded. JPEG cannot be transparent.
+The saved files contain the full results. Preview support, animation and model-side viewing depend on OpenCode and the selected model. The plugin returns final images only; streaming, partial previews, `response_format`, legacy `style`, arbitrary endpoints and per-call keys are unsupported.
 
-Transport is nonstreaming: the tool returns final images, not partial previews. `stream`, `partial_images`, `response_format`, legacy DALL·E `style`, arbitrary endpoints, and caller-supplied API keys are not accepted. Describe visual style in the prompt.
+## Approvals and failures
 
-## Safety and previews
-
-- Prompts and reference images are uploaded to OpenAI. Generation approval uses `chatgpt_image` or `openai_image` with the requested model ID. Output writes separately require `edit`; inputs require `read` or `webfetch`. For local files the plugin checks OpenCode's slash-separated path relative to the session when internal, as well as the canonical absolute path. A deny on either applies. If your rules deny by default, allow both forms for the files you intend to use. Outputs are not redirected to a different canonical path after approval.
-- To restrict a billing route, set permissions for its own tool. A rule for native `generate_image` does not cover these tools. Managed `tool.use` denials can target `chatgpt_image:*` or `openai_image:*`.
-- Before submission the plugin checks all destinations again and rejects overlap with outputs already in progress in the same plugin instance. Another process can still create a file during generation; exclusive writes protect that file, but the request may already have incurred charges.
-- **Allow always** for a local file proposes only its canonical absolute path. An explicit `ask` on the relative path can still prompt on later calls.
-- Requests stop waiting after five minutes or cancellation. Remote work may still complete and incur allowance usage or API charges. Never automatically retry an ambiguous failure.
-- API responses are capped at 256 MiB, decoded images at 32 MiB each. If a later file write fails, already saved images remain and their paths are reported.
-- Results distinguish requested settings from validated provider-reported settings and token usage, when available. Missing usage is unknown, not zero. No dollar charge, subscription balance, or serving-model identity is inferred.
-- Provider failures have sanitized categories and submission outcomes. A rejected request differs from an unknown outcome after submission; neither is automatically retried. Raw provider messages and metadata are not forwarded.
-- Enable **Transcript images** in OpenCode's TUI settings for thumbnails. No separate viewer plugin is needed.
+- Prompts and approved references go to OpenAI. `chatgpt_image` and `openai_image` use model IDs as permission resources. Native `generate_image` rules do not cover them. Managed `tool.use` policies can target `chatgpt_image:*` or `openai_image:*`.
+- Writes require `edit`. Local inputs and attachment handles require `read`; external files also require `external_directory`. For local files, a deny on the requested or resolved path applies. With deny-by-default rules, allow both the Location-relative and canonical absolute forms. **Allow always** proposes the canonical path only, so a relative `ask` rule may still prompt.
+- The plugin checks and reserves all output paths before submission. A separate process can still create a file during generation. If a batch fails while saving, completed files remain and the error lists them.
+- Requests have a five-minute deadline. After submission, stopping, timing out or encountering a server or save failure may still cost quota or money. **Check saved files and provider usage before requesting another generation.**
+- Results separate requested settings from provider-reported settings and token counts. Missing usage is unknown. The plugin does not estimate charges, remaining allowance or the actual serving model.
 
 [Development and tests](docs/contributing/README.md) · [MIT license](LICENSE)

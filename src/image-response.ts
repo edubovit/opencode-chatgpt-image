@@ -1,20 +1,24 @@
 import { Buffer } from 'node:buffer';
+import { isOutputFormat, type OutputFormat } from './api-parameters.ts';
+import { canonicalBase64Size } from './base64.ts';
 
-export type ImageReported = {
+export type ImageProvider = 'OpenAI' | 'Codex';
+
+type ImageReported = {
   size?: string;
   quality?: 'auto' | 'low' | 'medium' | 'high' | 'xhigh' | 'max' | 'standard' | 'hd';
   background?: 'auto' | 'opaque' | 'transparent';
-  output_format?: 'png' | 'jpeg' | 'webp' | 'svg' | 'gif';
+  output_format?: OutputFormat;
 };
 
-export type ImageCacheTokens = {
+type ImageCacheTokens = {
   image_tokens?: number;
   text_tokens?: number;
   cached_image_tokens?: number;
   cached_text_tokens?: number;
 };
 
-export type ImageTokenDetails = {
+type ImageTokenDetails = {
   image_tokens?: number;
   text_tokens?: number;
   cached_tokens?: number;
@@ -22,7 +26,7 @@ export type ImageTokenDetails = {
   cached_tokens_details?: ImageCacheTokens;
 };
 
-export type ImageUsage = {
+type ImageUsage = {
   input_tokens?: number;
   output_tokens?: number;
   total_tokens?: number;
@@ -75,10 +79,9 @@ export function imageResponseMetadata(value: unknown): ImageResponseMetadata {
   if (typeof size === 'string' && size === size.trim() && (size === 'auto' || /^[1-9]\d{0,4}x[1-9]\d{0,4}$/.test(size))) reported.size = size;
   const quality = member(source?.quality, ['auto', 'low', 'medium', 'high', 'xhigh', 'max', 'standard', 'hd']);
   const background = member(source?.background, ['auto', 'opaque', 'transparent']);
-  const format = member(source?.output_format, ['png', 'jpeg', 'webp', 'svg', 'gif']);
   if (quality) reported.quality = quality;
   if (background) reported.background = background;
-  if (format) reported.output_format = format;
+  if (isOutputFormat(source?.output_format)) reported.output_format = source.output_format;
 
   const rawUsage = record(source?.usage);
   const usage: ImageUsage = counts(rawUsage, ['input_tokens', 'output_tokens', 'total_tokens', 'cached_tokens']);
@@ -94,12 +97,12 @@ export function imageResponseMetadata(value: unknown): ImageResponseMetadata {
   return result;
 }
 
-export type ImageErrorCategory =
+type ImageErrorCategory =
   | 'invalid_request' | 'authentication' | 'access_denied' | 'content_filter'
   | 'quota' | 'rate_limit' | 'rate_limit_or_quota' | 'remote_error'
   | 'network' | 'invalid_response' | 'response_limit' | 'cancelled' | 'timeout';
 export type ImageErrorPhase = 'local' | 'dispatch' | 'response';
-export type ImageErrorOutcome = 'not_submitted' | 'remote_rejected' | 'ambiguous';
+type ImageErrorOutcome = 'not_submitted' | 'remote_rejected' | 'ambiguous';
 
 type ErrorContext = {
   phase: ImageErrorPhase;
@@ -150,10 +153,100 @@ export class ImageRequestError extends Error {
 }
 
 export function imageCancellation(signal: AbortSignal, phase: ImageErrorPhase): ImageRequestError {
-  const timeout = signal.reason instanceof Error && signal.reason.name === 'TimeoutError';
+  return cancellationError(signal.reason, phase);
+}
+
+export function cancellationError(reason: unknown, phase: ImageErrorPhase): ImageRequestError {
+  const timeout = reason instanceof Error && reason.name === 'TimeoutError';
   return new ImageRequestError(timeout ? 'timeout' : 'cancelled', timeout ? 'Image generation timed out.' : 'Image generation was cancelled.', {
     phase, outcome: phase === 'local' ? 'not_submitted' : 'ambiguous',
   });
+}
+
+export function imageResponseError(message: string, category: 'invalid_response' | 'response_limit' | 'network' = 'invalid_response'): ImageRequestError {
+  return new ImageRequestError(category, message, { phase: 'response', outcome: 'ambiguous' });
+}
+
+const MAX_IMAGE_BYTES = 32 * 1024 * 1024;
+const MAX_ERROR_BYTES = 64 * 1024;
+
+export function decodeImage(provider: ImageProvider, image: unknown): Buffer {
+  const encoded = record(image)?.b64_json;
+  if (typeof encoded !== 'string' || !encoded) throw imageResponseError(`${provider} returned no image data.`);
+  const tooLarge = () => imageResponseError(`${provider} image exceeds the 32 MiB limit.`, 'response_limit');
+  if (encoded.length > Math.ceil(MAX_IMAGE_BYTES / 3) * 4) throw tooLarge();
+  const size = canonicalBase64Size(encoded);
+  if (size === undefined) throw imageResponseError(`${provider} image data is not valid base64.`);
+  if (size > MAX_IMAGE_BYTES) throw tooLarge();
+  return Buffer.from(encoded, 'base64');
+}
+
+function discardBody(response: Response): void {
+  void response.body?.cancel().catch(() => {});
+}
+
+async function readJson(provider: ImageProvider, response: Response, signal: AbortSignal, maxBytes: number): Promise<unknown> {
+  const tooLarge = () => imageResponseError(`${provider} image response exceeds the ${maxBytes / 1024 / 1024} MiB limit.`, 'response_limit');
+  if (Number(response.headers.get('content-length')) > maxBytes) {
+    discardBody(response);
+    throw tooLarge();
+  }
+  if (!response.body) throw imageResponseError(`${provider} returned no image data.`);
+
+  const reader = response.body.getReader();
+  const abort = () => { void reader.cancel().catch(() => {}); };
+  signal.addEventListener('abort', abort, { once: true });
+  let buffer = Buffer.allocUnsafe(Math.min(maxBytes, 64 * 1024));
+  let size = 0;
+  let complete = false;
+  try {
+    while (true) {
+      signal.throwIfAborted();
+      let chunk: ReadableStreamReadResult<Uint8Array>;
+      try {
+        chunk = await reader.read();
+      } catch {
+        throw imageResponseError(`Could not read the ${provider} image response. Check connectivity.`, 'network');
+      }
+      signal.throwIfAborted();
+      if (chunk.done) {
+        complete = true;
+        break;
+      }
+      const length = size + chunk.value.byteLength;
+      if (length > maxBytes) throw tooLarge();
+      if (length > buffer.length) {
+        const expanded = Buffer.allocUnsafe(Math.min(maxBytes, Math.max(length, buffer.length * 2)));
+        buffer.copy(expanded, 0, 0, size);
+        buffer = expanded;
+      }
+      buffer.set(chunk.value, size);
+      size = length;
+    }
+  } finally {
+    signal.removeEventListener('abort', abort);
+    if (!complete) abort();
+    reader.releaseLock();
+  }
+  try {
+    return JSON.parse(buffer.toString('utf8', 0, size));
+  } catch {
+    throw imageResponseError(`${provider} returned invalid JSON.`);
+  }
+}
+
+export async function readImageResponse(
+  provider: ImageProvider, response: Response, signal: AbortSignal, maxBytes: number,
+): Promise<{ data: unknown[]; metadata: ImageResponseMetadata }> {
+  if (signal.aborted) {
+    discardBody(response);
+    throw imageCancellation(signal, 'response');
+  }
+  if (!response.ok) throw await imageStatusError(provider, response, signal);
+  const value = await readJson(provider, response, signal, maxBytes);
+  const data = record(value)?.data;
+  if (!Array.isArray(data)) throw imageResponseError(`${provider} returned no image data.`);
+  return { data, metadata: imageResponseMetadata(value) };
 }
 
 function retryAfter(headers: Headers): number | undefined {
@@ -176,44 +269,28 @@ function rejectionCategory(value: unknown): RejectionCategory | undefined {
   return undefined;
 }
 
-async function errorCategory(response: Response, signal: AbortSignal): Promise<{ category?: RejectionCategory; parameter?: string; providerCode?: string } | undefined> {
-  const maxBytes = 64 * 1024;
+async function errorCategory(provider: ImageProvider, response: Response, signal: AbortSignal) {
   const type = response.headers.get('content-type')?.split(';')[0]?.trim().toLowerCase();
-  if ((type !== 'application/json' && type !== 'application/problem+json')
-    || Number(response.headers.get('content-length')) > maxBytes || !response.body) {
-    void response.body?.cancel().catch(() => {});
+  if (type !== 'application/json' && type !== 'application/problem+json') {
+    discardBody(response);
     return undefined;
   }
-  const reader = response.body.getReader();
-  const abort = () => { void reader.cancel().catch(() => {}); };
-  signal.addEventListener('abort', abort, { once: true });
-  const buffer = Buffer.allocUnsafe(maxBytes);
-  let size = 0;
-  let complete = false;
   try {
-    while (!signal.aborted) {
-      const chunk = await reader.read();
-      if (chunk.done) {
-        complete = true;
-        const error = record(record(JSON.parse(buffer.toString('utf8', 0, size)))?.error);
-        return { category: rejectionCategory(error?.code) ?? rejectionCategory(error?.type), parameter: member(error?.param, errorParameters), providerCode: member(error?.code, requestCodes) ?? member(error?.type, requestCodes) };
-      }
-      if (size + chunk.value.byteLength > maxBytes) return undefined;
-      buffer.set(chunk.value, size);
-      size += chunk.value.byteLength;
-    }
+    const body = await readJson(provider, response, signal, MAX_ERROR_BYTES);
+    const error = record(record(body)?.error);
+    return {
+      category: rejectionCategory(error?.code) ?? rejectionCategory(error?.type),
+      parameter: member(error?.param, errorParameters),
+      providerCode: member(error?.code, requestCodes) ?? member(error?.type, requestCodes),
+    };
   } catch {
+    // Error details are optional; a missing, oversized or malformed body must not hide the HTTP status.
     return undefined;
-  } finally {
-    signal.removeEventListener('abort', abort);
-    if (!complete) abort();
-    reader.releaseLock();
   }
-  return undefined;
 }
 
-export async function imageStatusError(provider: 'OpenAI' | 'Codex', response: Response, signal: AbortSignal): Promise<ImageRequestError> {
-  const details = await errorCategory(response, signal);
+export async function imageStatusError(provider: ImageProvider, response: Response, signal: AbortSignal): Promise<ImageRequestError> {
+  const details = await errorCategory(provider, response, signal);
   const category = details?.category;
   if (signal.aborted) throw imageCancellation(signal, 'response');
   const status = response.status;

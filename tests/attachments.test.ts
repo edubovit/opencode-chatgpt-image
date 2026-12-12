@@ -1,7 +1,7 @@
 import assert from "node:assert/strict"
 import { test } from "node:test"
 import { Media, Message } from "@opencode/ai/effect"
-import { attachmentManifest, parseAttachment, readAttachment, referenceAdvice, requestImages, type AttachmentMessages } from "../src/attachments.ts"
+import { attachmentManifest, parseAttachment, readAttachment, requestImages, type AttachmentMessages } from "../src/attachments.ts"
 import { prepareReference, readReference } from "../src/references.ts"
 
 const png = Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+ip1sAAAAASUVORK5CYII=", "base64")
@@ -27,8 +27,6 @@ test("manifest contains bounded handles and message-local image numbers, never b
   for (const secret of [file.data, file.name, "private prompt"]) assert.equal(manifest.includes(secret), false)
   assert.match(manifest, /only newest 32/)
   assert.match(manifest, /attachment:msg_39:2/)
-  assert.match(referenceAdvice, /preserve.*identity/)
-  assert.match(referenceAdvice, /Do not silently omit/)
 })
 
 test("non-image and unsupported slots do not renumber attachment handles", () => {
@@ -36,6 +34,18 @@ test("non-image and unsupported slots do not renumber attachment handles", () =>
   const images = requestImages([Message.make({ id: user.id, role: "user", content: [media(file.data, "image/gif"), media(file.data)] })])
   assert.match(attachmentManifest(mixed, images), /"handle":"attachment:msg_photo:3","image":2/)
   assert.throws(() => readAttachment(parseAttachment("attachment:msg_photo:2")!, mixed, 1000), /PNG/)
+})
+
+test("reordered duplicates consume stored slots once, then keep the newest 32 matches", () => {
+  const repeated = Array.from({ length: 512 }, () => file)
+  const other = { ...file, mime: "image/jpeg" }
+  const stored: AttachmentMessages = [{ ...user, files: [other, ...repeated] }]
+  const parts = [...repeated, file, other, other].map(({ data, mime }) => media(data, mime))
+  const images = requestImages([Message.make({ id: user.id, role: "user", content: parts })])
+  const manifest = attachmentManifest(stored, images)
+  const handles = [...manifest.matchAll(/attachment:msg_photo:(\d+)/g)].map(match => Number(match[1]))
+  assert.deepEqual(handles, [...Array.from({ length: 31 }, (_, i) => 483 + i), 1])
+  assert.match(manifest, /"image":514,"mime":"image\/jpeg"/)
 })
 
 test("byte-backed inline media matches the stored base64 without reading a remote asset", () => {
@@ -73,6 +83,12 @@ test("attachment validation enforces bytes, base64 and detected MIME", () => {
     const altered: AttachmentMessages = [{ ...user, files: [file, { ...file, ...changed }] }]
     assert.throws(() => readAttachment(reference, altered, 500))
   }
+})
+
+test("rejects a noncanonical padded spelling of an otherwise valid PNG", () => {
+  const data = file.data.slice(0, -2) + "J="
+  assert.deepEqual(Buffer.from(data, "base64"), png)
+  assert.throws(() => readAttachment(reference, [{ ...user, files: [file, { ...file, data }] }], png.length), /invalid image data/)
 })
 
 test("attachment read uses read approval, never filesystem or source URI", async () => {

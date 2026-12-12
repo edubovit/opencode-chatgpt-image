@@ -22,7 +22,6 @@ function fixture(options: Context["options"]) {
   let beforeExecute: ((event: ToolHooks["execute.before"]) => Promise<void> | void) | undefined
   let contextReads = 0
   let loadContext: Context["session"]["context"] = async () => []
-  let registrations = 0
   const unused = () => { throw new Error("Unexpected host capability access") }
   const original = [native, legacy, "unrelated_tool"].map(name => ({ name, description: name, input: { type: "object" }, execute: unused }))
   const editor: ToolEditor = {
@@ -64,7 +63,6 @@ function fixture(options: Context["options"]) {
         return { async dispose() { beforeExecute = undefined } }
       },
       async transform(callback: Parameters<Context["tool"]["transform"]>[0]) {
-        registrations++
         transforms.add(callback)
         callback(editor)
         return { async dispose() { transforms.delete(callback); reload() } }
@@ -100,7 +98,6 @@ function fixture(options: Context["options"]) {
     },
     disposeScope() { transforms.clear(); commands.clear(); hooks.clear(); reload() },
     get tools() { return [...catalog.values()].filter(tool => !original.some(item => item.name === tool.name)) },
-    get registrations() { return registrations },
   }
 }
 
@@ -133,6 +130,8 @@ test("only the active route receives a session attachment manifest, without rest
     if (!visible.length) return ""
     const definition = event.tools[visible[0]!]!
     assert.ok(definition.description.length <= 2048)
+    assert.match(definition.description, /preserve.*identity/)
+    assert.match(definition.description, /do not silently omit/i)
     assert.equal(definition.input.additionalProperties, false)
     const properties = definition.input.properties as { reference_images: { description: string } }
     return properties.reference_images.description
@@ -182,7 +181,6 @@ for (const options of [{}, { defaultMode: "off" }, { defaultMode: "chatgpt" }, {
   test(`without a key only the subscription executor is registered (${JSON.stringify(options)})`, async () => {
     const f = fixture(options)
     const cleanup = await plugin.setup(f.ctx)
-    assert.equal(f.registrations, 2)
     assert.deepEqual(f.operations.slice(0, 3), initOrder)
     assert.equal(f.catalog.has(native), false)
     assert.equal(f.catalog.has("unrelated_tool"), true)
@@ -206,7 +204,6 @@ for (const options of [{}, { defaultMode: "off" }, { defaultMode: "chatgpt" }, {
 test("a configured key registers both directly gated tools without accessing OAuth or exposing the key", async () => {
   const f = fixture({ apiKey: key, allowExternalReferences: true })
   const cleanup = await plugin.setup(f.ctx)
-  assert.equal(f.registrations, 2)
   assert.deepEqual(f.operations.slice(0, 3), initOrder)
   assert.equal(f.catalog.has(native), false)
   assert.equal(f.catalog.has("unrelated_tool"), true)
@@ -255,7 +252,6 @@ for (const options of [
     const f = fixture(options)
     const warnings = t.mock.method(console, "warn", () => {})
     assert.equal(await plugin.setup(f.ctx), undefined)
-    assert.equal(f.registrations, 1)
     assert.deepEqual(f.operations, initOrder)
     assert.equal(f.catalog.has(native), false)
     assert.equal(f.catalog.has("unrelated_tool"), true)

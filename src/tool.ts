@@ -1,13 +1,15 @@
 import { realpath } from "node:fs/promises"
-import { basename, relative } from "node:path"
+import { basename, extname, relative } from "node:path"
 import type { Plugin } from "@opencode/plugin"
-import type { Info } from "@opencode/plugin/promise/tool"
+import type { Info, Result, ToolContext } from "@opencode/plugin/promise/tool"
 import { prepareCodexAuth, type Connections } from "./auth.ts"
-import { generateImage } from "./codex.ts"
+import { waitFor } from "./cancellation.ts"
+import { codexModel, codexRequestLimit, generateImage } from "./codex.ts"
 import { reserveOutputs, resolveOutputPath, writeImage } from "./files.ts"
-import { fileResources, fileSave, prepareReference, readReference } from "./references.ts"
 import { ImageRequestError } from "./image-response.ts"
-import { referenceAdvice } from "./attachments.ts"
+import { apiRequestLimit, generateApiImages, type ApiImage, type ImageUpload } from "./openai.ts"
+import { fileResources, fileSave, prepareReference, readReference, type Reference } from "./references.ts"
+import { parseImageInput, toolDefinition, type ImageInput, type ImageRoute } from "./tool-input.ts"
 
 export type ImageContext = {
   location: { directory: string; workspaceID?: string; project: { id: string; directory: string } }
@@ -16,149 +18,209 @@ export type ImageContext = {
   session: Pick<Plugin.Context["session"], "get" | "context">
 }
 
-type ImageSession = Awaited<ReturnType<ImageContext["session"]["get"]>>
+type ToolOptions = { allowExternalReferences: boolean; timeoutMs?: number; fetcher?: typeof fetch }
+type ApiInput = Extract<ImageInput, { name: "openai_image" }>
 
-export function sessionWorktree(location: ImageContext["location"], session: ImageSession) {
-  if (location.workspaceID !== undefined) {
+function apiSettings({ parameters, n, format }: ApiInput) {
+  const { model, quality, size, complexity, frame_count, frame_duration_ms, svg_model } = parameters
+  return {
+    model, quality, size, n, output_format: format,
+    ...(complexity !== undefined && { complexity }),
+    ...(frame_count !== undefined && { frame_count }),
+    ...(frame_duration_ms !== undefined && { frame_duration_ms }),
+    ...(svg_model !== undefined && { svg_model }),
+  }
+}
+
+function generationApproval(input: ImageInput, outputs: string[]) {
+  if (input.name === "chatgpt_image") {
+    return {
+      resources: [codexModel],
+      metadata: {
+        description: "Send the prompt and references to OpenAI using the Codex allowance.",
+        referenceCount: input.references.length,
+        output_path: outputs[0],
+      },
+    }
+  }
+  const { model, svg_model } = input.parameters
+  const description = svg_model
+    ? "Pay for OpenAI image generation and SVG authoring."
+    : "Pay for an OpenAI Images API request."
+  return { resources: svg_model ? [model, svg_model] : [model], metadata: { description, ...apiSettings(input) } }
+}
+
+function outputNames({ outputPath, n }: ImageInput) {
+  const extension = extname(outputPath)
+  const stem = outputPath.slice(0, -extension.length)
+  return Array.from({ length: n }, (_, i) => i === 0 ? outputPath : `${stem}-${i + 1}${extension}`)
+}
+
+async function prepareCall(ctx: ImageContext, call: ToolContext, signal: AbortSignal, input: ImageInput, allowExternal: boolean) {
+  const { sessionID, agent, messageID, id } = call
+  const getSession = () => waitFor(signal, () => ctx.session.get({ sessionID }, { signal })).catch(() => {
+    throw new Error("OpenCode could not confirm the session Location. Check saved files and usage. Do not automatically retry.")
+  })
+  const { location: { directory }, projectID } = await getSession()
+  if (ctx.location.workspaceID !== undefined) {
     throw new Error("Image tools require a server-local Location. Workspace connector files are not supported. No image request was made.")
   }
-  if (relative(location.directory, session.location.directory) !== "" || location.project.id !== session.projectID) {
+  if (relative(ctx.location.directory, directory) !== "" || ctx.location.project.id !== projectID) {
     throw new Error("The image tool location does not match the session. No image request was made.")
   }
-  return location.project.directory
-}
+  const checkLocation = async () => {
+    const current = await getSession()
+    if (current.location.directory !== directory || current.projectID !== projectID) {
+      throw new Error("The session moved. No further output will be written. Do not automatically retry.")
+    }
+    signal.throwIfAborted()
+  }
 
-type ImageInput = {
-  prompt: string
-  output_path: string
-  reference_images: string[]
-  background: "opaque" | "transparent"
-}
+  const worktree = ctx.location.project.directory
+  const root = await realpath(directory)
+  const paths = outputNames(input)
+  const outputs = await Promise.all(paths.map(path => resolveOutputPath(directory, path, input.format, root)))
+  const prepare = (source: string) => prepareReference(directory, source, allowExternal, worktree, root)
+  const references = await Promise.all(input.references.map(prepare))
+  const overlay = input.name === "openai_image" && input.overlay
+    ? { kind: input.overlay.kind, reference: await prepare(input.overlay.source) }
+    : undefined
 
-export function waitFor<T>(signal: AbortSignal, operation: () => Promise<T>): Promise<T> {
-  signal.throwIfAborted()
-  return new Promise((resolve, reject) => {
-    const abort = () => reject(new DOMException("Image generation cancelled.", "AbortError"))
-    signal.addEventListener("abort", abort, { once: true })
-    Promise.resolve().then(() => {
-      signal.throwIfAborted()
-      return operation()
-    }).then(value => {
-      signal.removeEventListener("abort", abort)
-      resolve(value)
-    }, error => {
-      signal.removeEventListener("abort", abort)
-      reject(error)
+  const authorize = (action: string, resources: string[], save = resources, metadata?: Record<string, unknown>) =>
+    ctx.permission.assert({
+      sessionID, agent, source: { type: "tool", messageID, id }, action, resources, save,
+      ...(metadata && { metadata }),
     })
-  })
+  const approval = generationApproval(input, outputs)
+  await waitFor(signal, () => authorize(input.name, approval.resources, undefined, approval.metadata))
+  const writeResources = outputs.flatMap((output, i) => fileResources(directory, worktree, root, paths[i]!, output))
+  await waitFor(signal, () => authorize("edit", writeResources, fileSave(outputs)))
+
+  let attachments: ReturnType<ImageContext["session"]["context"]> | undefined
+  const loadAttachments = () => attachments ??= ctx.session.context({ sessionID }, { signal })
+  const read = (reference: Reference, limit: number) => readReference(reference, signal, limit, authorize, loadAttachments)
+  return { directory, paths, outputs, references, overlay, read, checkLocation }
 }
 
-function parseInput(value: unknown): ImageInput {
-  if (typeof value !== "object" || value === null || Array.isArray(value)) throw new Error("Expected image tool arguments.")
-  const input = value as Record<string, unknown>
-  if (Object.keys(input).some(key => !["prompt", "output_path", "reference_images", "background"].includes(key))) {
-    throw new Error("Unknown image tool argument. Model, quality and exact size selection are not supported.")
+type PreparedCall = Awaited<ReturnType<typeof prepareCall>>
+
+async function loadInputs(ctx: ImageContext, input: ImageInput, { read, references, overlay }: PreparedCall, signal: AbortSignal) {
+  if (input.name === "chatgpt_image") {
+    const images: string[] = []
+    let remaining = codexRequestLimit
+    for (const reference of references) {
+      const { mime, bytes } = await read(reference, 10 * 1024 * 1024)
+      const prefix = `data:${mime};base64,`
+      remaining -= prefix.length + Math.ceil(bytes.length / 3) * 4
+      if (remaining < 0) throw new Error("Encoded references exceed the 48 MiB Codex request limit.")
+      images.push(prefix + bytes.toString("base64"))
+    }
+    const confirmAuth = await waitFor(signal, () => prepareCodexAuth(ctx.integration.connection, signal))
+    return { name: input.name, confirmAuth, request: { prompt: input.prompt, background: input.background, images } }
   }
-  if (typeof input.prompt !== "string" || !input.prompt.trim() || input.prompt.length > 32_000) {
-    throw new Error("prompt must contain 1–32000 characters.")
+
+  let remaining = apiRequestLimit
+  const upload = async (reference: Reference, limit = 49_999_999) => {
+    if (remaining <= 0) throw new Error("Combined image uploads exceed the 200 MiB limit.")
+    const image = await read(reference, Math.min(remaining, limit))
+    remaining -= image.bytes.length
+    return image
   }
-  if (typeof input.output_path !== "string" || !input.output_path.trim()) throw new Error("output_path is required.")
-  const references = input.reference_images === undefined ? [] : input.reference_images
-  if (!Array.isArray(references) || references.length > 5 || references.some(path => typeof path !== "string" || !path.trim())) {
-    throw new Error("reference_images must contain at most five nonempty attachment handles, paths or HTTPS URLs.")
+  const images: ImageUpload[] = []
+  for (const reference of references) images.push(await upload(reference))
+  const overlays: { mask?: ImageUpload; markup?: ImageUpload } = {}
+  if (overlay) {
+    const { kind, reference } = overlay
+    const image = await upload(reference, kind === "mask" ? 3_999_999 : undefined)
+    if (image.mime !== "image/png") throw new Error(`${kind} must be PNG.`)
+    overlays[kind] = image
   }
-  const background = input.background === undefined ? "opaque" : input.background
-  if (background !== "opaque" && background !== "transparent") throw new Error("background must be opaque or transparent.")
-  return { prompt: input.prompt, output_path: input.output_path, reference_images: references, background }
+  return { name: input.name, parameters: { ...input.parameters, prompt: input.prompt }, images, overlays }
+}
+
+function toolResult(input: ImageInput, paths: string[], images: ApiImage[]): Result {
+  const { bytes, reported, usage } = images[0]!
+  const text = [`Saved ${paths.join(", ")}`]
+  let metadata: Record<string, unknown>
+  if (input.name === "chatgpt_image") {
+    text.push("Used the Codex subscription image backend. The effective image model and variant are unverified.")
+    metadata = { output_path: paths[0], requested_model: codexModel, effective_model: null, bytes: bytes.length }
+  } else {
+    const { model, ...settings } = apiSettings(input)
+    text.push(`Billed to the OpenAI API. Requested model: ${model}; quality: ${settings.quality}; size: ${settings.size}.`)
+    if (settings.svg_model) text.push(`SVG authoring model: ${settings.svg_model} (additional authoring charges).`)
+    metadata = { output_paths: paths, requested_model: model, ...settings }
+  }
+  if (reported) text.push(`Reported settings: ${JSON.stringify(reported)}`)
+  if (usage) text.push(`Reported usage: ${JSON.stringify(usage)}`)
+  return {
+    content: [
+      { type: "text", text: text.join("\n") },
+      ...images.map(({ bytes, mime }, i) => ({
+        type: "file" as const, uri: `data:${mime};base64,${bytes.toString("base64")}`, mime, name: basename(paths[i]!),
+      })),
+    ],
+    metadata: { ...metadata, ...(reported && { reported }), ...(usage && { usage }) },
+  }
 }
 
 export function createImageTool(
-  ctx: ImageContext,
-  lifetime: AbortSignal,
-  timeoutMs = 300_000,
-  fetcher: typeof fetch = fetch,
-  allowExternalReferences = true,
+  ctx: ImageContext, lifetime: AbortSignal, route: ImageRoute,
+  { allowExternalReferences, timeoutMs = 300_000, fetcher = fetch }: ToolOptions,
 ): Info<Record<string, unknown>> {
   return {
-    name: "chatgpt_image",
-    description: "Generate or edit one PNG only when the user requests an image. Uses the active Codex login and ChatGPT allowance; no API-key fallback or automatic retries. Describe size and style in the prompt; model, quality and dimensions are backend-controlled. Relative paths use the server-local Location directory, not cd or a paired machine. Workspace connectors are unsupported. Save a new .png inside the Location. " + referenceAdvice,
-    input: {
-      type: "object",
-      properties: {
-        prompt: { type: "string", minLength: 1, maxLength: 32_000, description: "Image description or editing instructions. Include the desired aspect ratio here." },
-        output_path: { type: "string", minLength: 1, description: "New .png path inside the server-local Location directory, for example output/hero.png. Existing files are never overwritten." },
-        reference_images: { type: "array", maxItems: 5, items: { type: "string", minLength: 1 }, description: "Up to five PNG/JPEG/WebP images (10 MiB each). Use exact attachment: handles, local paths or public HTTPS URLs. External local paths require allowExternalReferences and file approval." },
-        background: { type: "string", enum: ["opaque", "transparent"], description: "Requested background, default opaque." },
-      },
-      required: ["prompt", "output_path"],
-      additionalProperties: false,
-    },
-    options: { codemode: false },
+    ...toolDefinition(route),
     async execute(value, call) {
-      const input = parseInput(value)
+      const input = parseImageInput(value, route)
       const deadline = new AbortController()
       const timer = setTimeout(() => deadline.abort(), timeoutMs)
       timer.unref()
       const signal = AbortSignal.any([call.signal, lifetime, deadline.signal])
+      const saved: string[] = []
+      let saving: string | undefined
       let releaseOutputs: (() => void) | undefined
       let submitted = false
       try {
-        signal.throwIfAborted()
-        const session = await waitFor(signal, () => ctx.session.get({ sessionID: call.sessionID }, { signal }))
-        const directory = session.location.directory
-        const worktree = sessionWorktree(ctx.location, session)
-        const root = await realpath(directory)
-        const output = await resolveOutputPath(directory, input.output_path)
-        const references = await Promise.all(input.reference_images.map(path => prepareReference(directory, path, allowExternalReferences, worktree)))
-        const assert = (action: string, resources: string[], save = resources, metadata?: Record<string, unknown>) => waitFor(signal, () => ctx.permission.assert({
-          sessionID: call.sessionID,
-          agent: call.agent,
-          source: { type: "tool", messageID: call.messageID, id: call.id },
-          action,
-          resources,
-          save,
-          ...(metadata === undefined ? {} : { metadata }),
-        }))
-        await assert("chatgpt_image", ["gpt-image-2"], undefined, { description: "Send prompt and reference images to OpenAI; consumes Codex allowance.", referenceCount: references.length, output_path: output })
-        await assert("edit", fileResources(directory, worktree, root, input.output_path, output), fileSave([output]))
-        signal.throwIfAborted()
-        const images: string[] = []
-        let attachments: ReturnType<ImageContext["session"]["context"]> | undefined
-        const loadAttachments = () => attachments ??= ctx.session.context({ sessionID: call.sessionID }, { signal })
-        for (const reference of references) {
-          const image = await readReference(reference, signal, 10 * 1024 * 1024, assert, loadAttachments)
-          images.push(`data:${image.mime};base64,${image.bytes.toString("base64")}`)
-        }
-        const confirmAuth = await waitFor(signal, () => prepareCodexAuth(ctx.integration.connection, signal))
-        signal.throwIfAborted()
-        const checkLocation = async () => {
-          signal.throwIfAborted()
-          const current = await waitFor(signal, () => ctx.session.get({ sessionID: call.sessionID }, { signal }))
-          if (current.location.directory !== directory || current.projectID !== session.projectID) {
-            throw new Error("The session moved during image generation. No output was written; do not automatically retry.")
-          }
-          signal.throwIfAborted()
-        }
-        await waitFor(signal, () => call.progress({ status: "generating", output_path: output }))
-        releaseOutputs = await reserveOutputs(directory, [input.output_path], [output])
+        const prepared = await prepareCall(ctx, call, signal, input, allowExternalReferences)
+        const { directory, paths, outputs, checkLocation } = prepared
+        const ready = await loadInputs(ctx, input, prepared, signal)
+        const progress = ready.name === "chatgpt_image" ? { output_path: outputs[0] } : { output_paths: [...outputs] }
+        await waitFor(signal, () => call.progress({ status: "generating", ...progress }))
+        releaseOutputs = await reserveOutputs(directory, paths, outputs, input.format)
         await checkLocation()
-        const auth = await waitFor(signal, confirmAuth)
-        await checkLocation()
-        submitted = true
-        const result = await generateImage({ prompt: input.prompt, background: input.background, images }, auth, signal, fetcher)
-        await checkLocation()
-        await writeImage(directory, output, result.bytes, signal)
-        return {
-          content: [
-            { type: "text", text: `Saved ${output}\nUsed the Codex subscription image backend. Effective image model and variant are unverified.${result.reported ? `\nReported settings: ${JSON.stringify(result.reported)}` : ""}${result.usage ? `\nReported usage: ${JSON.stringify(result.usage)}` : ""}` },
-            { type: "file", uri: `data:image/png;base64,${result.bytes.toString("base64")}`, mime: "image/png", name: basename(output) },
-          ],
-          metadata: { output_path: output, requested_model: result.requestedModel, effective_model: result.effectiveModel, bytes: result.bytes.length, ...(result.reported ? { reported: result.reported } : {}), ...(result.usage ? { usage: result.usage } : {}) },
+
+        let images: ApiImage[]
+        if (ready.name === "chatgpt_image") {
+          const auth = await waitFor(signal, ready.confirmAuth)
+          await checkLocation()
+          submitted = true
+          const image = await generateImage(ready.request, auth, signal, fetcher)
+          images = [{ ...image, mime: "image/png" }]
+        } else {
+          submitted = true
+          images = await generateApiImages(ready.parameters, ready.images, ready.overlays, route.apiKey, signal, fetcher)
         }
+
+        for (const [i, image] of images.entries()) {
+          await checkLocation()
+          saving = outputs[i]!
+          await writeImage(directory, saving, image.bytes, signal, input.format)
+          saved.push(saving)
+          saving = undefined
+        }
+        return toolResult(input, saved, images)
       } catch (error) {
-        if (deadline.signal.aborted || signal.aborted) throw new ImageRequestError(deadline.signal.aborted ? "timeout" : "cancelled", `Image generation ${deadline.signal.aborted ? "timed out" : "cancelled"}.`, {
-          phase: submitted ? "dispatch" : "local", outcome: submitted ? "ambiguous" : "not_submitted",
-        })
+        const partial = saved.length ? ` Files already saved: ${saved.join(", ")}.` : ""
+        if (signal.aborted) {
+          const timedOut = deadline.signal.aborted
+          throw new ImageRequestError(timedOut ? "timeout" : "cancelled", `Image generation ${timedOut ? "timed out" : "cancelled"}.${partial}`, {
+            phase: submitted ? "dispatch" : "local", outcome: submitted ? "ambiguous" : "not_submitted",
+          })
+        }
+        if (saving || saved.length) {
+          const failure = saving ? `Could not save ${saving}.` : "Could not finish processing the images."
+          throw new Error(`${failure}${partial} OpenAI returned a result and usage may have been charged. Do not automatically retry.`)
+        }
         throw error
       } finally {
         releaseOutputs?.()

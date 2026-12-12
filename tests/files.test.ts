@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { test } from "node:test";
 import type { TestContext } from "node:test";
-import { readReferenceFile, readReferenceImage, reserveOutputs, resolveOutputPath, resolveReferencePath, writeImage } from "../src/files.ts";
+import { readReferenceFile, reserveOutputs, resolveOutputPath, resolveReferencePath, writeImage } from "../src/files.ts";
 
 const png = Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAAAXNSR0IArs4c6QAAAARnQU1BAACxjwv8YQUAAAAJcEhZcwAADsMAAA7DAcdvqGQAAAANSURBVBhXY/jPwPAfAAUAAf+mXJtdAAAAAElFTkSuQmCC", "base64");
 const jpeg = Buffer.from("/9j/4AAQSkZJRgABAQEAYABgAAD/2wBDAAMCAgMCAgMDAwMEAwMEBQgFBQQEBQoHBwYIDAoMDAsKCwsNDhIQDQ4RDgsLEBYQERMUFRUVDA8XGBYUGBIUFRT/2wBDAQMEBAUEBQkFBQkUDQsNFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBT/wAARCAABAAEDASIAAhEBAxEB/8QAHwAAAQUBAQEBAQEAAAAAAAAAAAECAwQFBgcICQoL/8QAtRAAAgEDAwIEAwUFBAQAAAF9AQIDAAQRBRIhMUEGE1FhByJxFDKBkaEII0KxwRVS0fAkM2JyggkKFhcYGRolJicoKSo0NTY3ODk6Q0RFRkdISUpTVFVWV1hZWmNkZWZnaGlqc3R1dnd4eXqDhIWGh4iJipKTlJWWl5iZmqKjpKWmp6ipqrKztLW2t7i5usLDxMXGx8jJytLT1NXW19jZ2uHi4+Tl5ufo6erx8vP09fb3+Pn6/8QAHwEAAwEBAQEBAQEBAQAAAAAAAAECAwQFBgcICQoL/8QAtREAAgECBAQDBAcFBAQAAQJ3AAECAxEEBSExBhJBUQdhcRMiMoEIFEKRobHBCSMzUvAVYnLRChYkNOEl8RcYGRomJygpKjU2Nzg5OkNERUZHSElKU1RVVldYWVpjZGVmZ2hpanN0dXZ3eHl6goOEhYaHiImKkpOUlZaXmJmaoqOkpaanqKmqsrO0tba3uLm6wsPExcbHyMnK0tPU1dbX2Nna4uPk5ebn6Onq8vP09fb3+Pn6/9oADAMBAAIRAxEAPwD50ooor8MP9Uz/2Q==", "base64");
@@ -122,6 +122,7 @@ test("output and reference resolution reject symlink/junction escapes", async (t
   const escape = join(root, "escape");
   if (!(await link(t, outside, escape))) return;
   await assert.rejects(resolveOutputPath(root, "escape/new/deep/image.png"), /within the session directory/);
+  await assert.rejects(resolveOutputPath(root, "escape/new/deep/image.png", "png", root), /within the session directory/);
   await assert.rejects(resolveReferencePath(root, "escape/reference.png"), /within the session directory/);
   await assert.rejects(writeImage(root, "escape/image.png", png, signal()), /within the session directory/);
   await assert.rejects(lstat(join(outside, "image.png")), { code: "ENOENT" });
@@ -139,8 +140,22 @@ test("in-tree links and a linked session directory use canonical paths", async (
   if (!(await link(t, root, session))) return;
   const target = await resolveOutputPath(session, "image.png");
   assert.equal(target, join(root, "image.png"));
+  assert.equal(await resolveOutputPath(session, "image.png", "png", root), target);
   await writeImage(session, target, png, signal());
   assert.deepEqual(await readFile(target), png);
+});
+
+test("reserving outputs rechecks a linked session after preflight with a known root", async t => {
+  const { root, outside } = await workspace(t);
+  const session = join(dirname(root), "location");
+  if (!(await link(t, root, session))) return;
+  const source = "nested/image.png";
+  const approved = await resolveOutputPath(session, source, "png", root);
+  assert.equal(approved, join(root, source));
+  await rename(session, join(dirname(root), "old-location"));
+  if (!(await link(t, outside, session))) return;
+  await assert.rejects(reserveOutputs(session, [source], [approved]), /changed after approval/);
+  await assert.rejects(writeImage(session, approved, png, signal()), /within the session directory/);
 });
 
 test("writer revalidates when an output ancestor changes after resolution", async (t) => {
@@ -181,7 +196,7 @@ test("reference MIME types come from decodable PNG, JPEG and WebP bytes, not ext
     const path = join(root, name);
     await writeFile(path, bytes);
     assert.equal(await resolveReferencePath(root, name), path);
-    assert.equal(await readReferenceImage(path, signal()), `data:${mime};base64,${bytes.toString("base64")}`);
+    assert.deepEqual(await readReferenceFile(path, signal()), { bytes, mime });
   }
 });
 
@@ -198,12 +213,12 @@ test("PNG references require image data even when metadata, header and trailer a
 test("reference images must be regular supported image files", async (t) => {
   const { root } = await workspace(t);
   await assert.rejects(resolveReferencePath(root, "."), /regular file/);
-  await assert.rejects(readReferenceImage(root, signal()), /regular file/);
+  await assert.rejects(readReferenceFile(root, signal()), /regular file/);
   await assert.rejects(resolveReferencePath(root, "missing.png"), { code: "ENOENT" });
   for (const bytes of [Buffer.alloc(0), Buffer.from("secret raw image data"), Buffer.from("GIF89a"), png.subarray(0, 8), jpeg.subarray(0, 10), webp.subarray(0, 20)]) {
     const path = join(root, "invalid.png");
     await writeFile(path, bytes);
-    await assert.rejects(readReferenceImage(path, signal()), (error: Error) => {
+    await assert.rejects(readReferenceFile(path, signal()), (error: Error) => {
       assert.match(error.message, /PNG, JPEG, or WebP/);
       assert.doesNotMatch(error.message, /secret raw image data/);
       return true;
@@ -264,8 +279,25 @@ test("oversized reference files are rejected before reading image data", async (
   await handle.close();
   const prototype = await filePrototype(root);
   const read = t.mock.method(prototype, "read", async () => { throw new Error("Should not read oversized files"); });
-  await assert.rejects(readReferenceImage(path, signal()), /10 MiB/);
+  await assert.rejects(readReferenceFile(path, signal()), /10 MiB/);
   assert.equal(read.mock.callCount(), 0);
+});
+
+test("short reads preserve all bytes when a reference grows to exactly the limit", async t => {
+  const { root } = await workspace(t);
+  const path = join(root, "growing.png");
+  await writeFile(path, png.subarray(0, 8));
+  const prototype = await filePrototype(root);
+  const original = prototype.read;
+  let grew = false;
+  t.mock.method(prototype, "read", async function (this: FileHandle, buffer: Buffer, offset = 0, length = buffer.length - offset) {
+    if (!grew) {
+      grew = true;
+      await appendFile(path, png.subarray(8));
+    }
+    return Reflect.apply(original, this, [buffer, offset, Math.min(7, length)]);
+  });
+  assert.deepEqual(await readReferenceFile(path, signal(), png.length), { bytes: png, mime: "image/png" });
 });
 
 test("reference reads enforce the limit even when the file grows after stat", async (t) => {
@@ -282,14 +314,14 @@ test("reference reads enforce the limit even when the file grows after stat", as
     }
     return Reflect.apply(original, this, args);
   });
-  await assert.rejects(readReferenceImage(path, signal()), /10 MiB/);
+  await assert.rejects(readReferenceFile(path, signal()), /10 MiB/);
 });
 
 test("already-aborted operations do not read or create files or directories", async (t) => {
   const { root } = await workspace(t);
   const controller = new AbortController();
   controller.abort();
-  await assert.rejects(readReferenceImage(join(root, "missing.png"), controller.signal), { name: "AbortError" });
+  await assert.rejects(readReferenceFile(join(root, "missing.png"), controller.signal), { name: "AbortError" });
   await assert.rejects(writeImage(root, "new/image.png", png, controller.signal), { name: "AbortError" });
   await assert.rejects(lstat(join(root, "new")), { code: "ENOENT" });
 });
@@ -306,7 +338,7 @@ test("reference cancellation is honored between read chunks", async (t) => {
     controller.abort();
     return result;
   });
-  await assert.rejects(readReferenceImage(path, controller.signal), { name: "AbortError" });
+  await assert.rejects(readReferenceFile(path, controller.signal), { name: "AbortError" });
   assert.deepEqual(await readFile(path), png);
 });
 

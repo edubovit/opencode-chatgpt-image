@@ -1,6 +1,7 @@
 import assert from "node:assert/strict"
 import { test } from "node:test"
-import { apiParameterProperties, imageModes, isImageMode, parseConfig, resolveApiParameters } from "../src/config.ts"
+import { imageModes, isImageMode, parseConfig } from "../src/config.ts"
+import { apiParameterProperties, resolveApiParameters } from "../src/api-parameters.ts"
 
 const base = {
   model: "gpt-image-2.6-sunburst", quality: "max", size: "3840x2160",

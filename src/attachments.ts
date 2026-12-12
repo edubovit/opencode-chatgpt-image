@@ -1,11 +1,11 @@
 import type { Plugin } from "@opencode/plugin"
 import type { SessionContext } from "@opencode/plugin/promise/session"
-import { imageType } from "./files.ts"
+import { referenceMime } from "./raster.ts"
+import { canonicalBase64Size } from "./base64.ts"
 
 export type AttachmentMessages = Awaited<ReturnType<Plugin.Context["session"]["context"]>>
-export const referenceAdvice = "Seeing a photo in chat does not upload it. Copy exact attachment: handles listed under reference_images; never guess paths, pass [Image N] labels or copy base64. In the prompt, describe each image's role in reference_images order (image 1, image 2, etc.), what to preserve (identity, composition, colors) and what to change. Put the edit target first. For revisions use the latest accepted PNG/JPEG/WebP path first; add original identity, product or style references only as needed. Specify the small change and preserve other details. Do not silently omit references or exceed the limit; ask to reattach missing images."
-
 const supported = ["image/png", "image/jpeg", "image/webp"]
+const manifestLimit = 32
 type RequestImage = { messageID: string; image: number; mime: string; data: string }
 
 export function parseAttachment(source: string) {
@@ -32,18 +32,38 @@ export function requestImages(messages: SessionContext["messages"]): RequestImag
 }
 
 export function attachmentManifest(messages: AttachmentMessages, images: RequestImage[]): string {
-  // OpenCode can deduplicate mentioned media or an earlier hook can remove it. Only stored files have stable slots.
-  const users = new Map(messages.filter(message => message.type === "user").map(message => [message.id, message]))
-  const entries = new Map<string, { handle: string; image: number; mime: string }>()
-  for (const { messageID, image, data, mime } of images) {
-    const files = users.get(messageID)?.files
-    if (!files) continue
-    const index = files.findIndex((file, i) => file.mime === mime && file.data === data && !entries.has(`attachment:${messageID}:${i + 1}`))
-    if (index < 0) continue
-    const handle = `attachment:${messageID}:${index + 1}`
-    entries.set(handle, { handle, image, mime })
+  // Match only visible media, in request order. Keep the large base64 strings as
+  // map keys without concatenating them or repeatedly scanning duplicate slots.
+  const slots = new Map<string, Map<string, number[]>>()
+  for (const { messageID, mime } of images) {
+    const key = `${messageID}:${mime}`
+    if (!slots.has(key)) slots.set(key, new Map())
   }
-  return `Available session images (oldest to newest; image numbers are within each source message, not upload order${entries.size > 32 ? "; only newest 32 shown" : ""}): ${JSON.stringify([...entries.values()].slice(-32))}.`
+  for (const message of messages) {
+    if (message.type !== "user" || !message.files) continue
+    // Popping in request order then consumes the first unused stored slot.
+    for (let i = message.files.length - 1; i >= 0; i--) {
+      const { mime, data } = message.files[i]!
+      const byData = slots.get(`${message.id}:${mime}`)
+      if (!byData) continue
+      const matching = byData.get(data)
+      if (matching) matching.push(i + 1)
+      else byData.set(data, [i + 1])
+    }
+  }
+  const entries: { handle: string; image: number; mime: string }[] = []
+  let truncated = false
+  for (const { messageID, image, data, mime } of images) {
+    const slot = slots.get(`${messageID}:${mime}`)?.get(data)?.pop()
+    if (slot === undefined) continue
+    if (entries.length === manifestLimit) {
+      entries.shift()
+      truncated = true
+    }
+    entries.push({ handle: `attachment:${messageID}:${slot}`, image, mime })
+  }
+  const note = truncated ? `; only newest ${manifestLimit} shown` : ""
+  return `Available session images (oldest to newest; image numbers are within each source message, not upload order${note}): ${JSON.stringify(entries)}.`
 }
 
 export function readAttachment(reference: NonNullable<ReturnType<typeof parseAttachment>>, messages: AttachmentMessages, limit: number) {
@@ -54,11 +74,11 @@ export function readAttachment(reference: NonNullable<ReturnType<typeof parseAtt
     throw new Error("Attachment must contain PNG, JPEG, or WebP image data.")
   }
   if (file.data.length > Math.ceil(limit / 3) * 4) throw new Error("Attachment exceeds the reference image byte limit.")
-  if (!file.data.length || file.data.length % 4 || !/^[A-Za-z0-9+/]*={0,2}$/.test(file.data)) throw new Error("Attachment contains invalid image data.")
+  const size = canonicalBase64Size(file.data)
+  if (size === undefined) throw new Error("Attachment contains invalid image data.")
+  if (size > limit) throw new Error("Attachment exceeds the reference image byte limit.")
   const bytes = Buffer.from(file.data, "base64")
-  if (bytes.length > limit) throw new Error("Attachment exceeds the reference image byte limit.")
-  if (bytes.toString("base64") !== file.data) throw new Error("Attachment contains invalid image data.")
-  const mime = imageType(bytes)
+  const mime = referenceMime(bytes)
   if (!mime || mime !== file.mime) throw new Error("Attachment image content does not match its supported MIME type.")
   return { bytes, mime, name: `attachment-${reference.index + 1}.${mime.slice(6)}` }
 }

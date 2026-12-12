@@ -1,7 +1,8 @@
 import assert from "node:assert/strict"
 import { test } from "node:test"
 import { validSvg, validGif } from "../src/extra-formats.ts"
-import { parseConfig, resolveApiParameters } from "../src/config.ts"
+import { parseConfig } from "../src/config.ts"
+import { resolveApiParameters } from "../src/api-parameters.ts"
 import { generateApiImages } from "../src/openai.ts"
 
 const svg = Buffer.from('<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16"><defs><linearGradient id="g"><stop stop-color="red"/></linearGradient></defs><path fill="url(#g)" d="M0 0h16v16z"/></svg>')

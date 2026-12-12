@@ -11,7 +11,8 @@ import { PassThrough } from "node:stream";
 import { setImmediate } from "node:timers/promises";
 import { test } from "node:test";
 import type { TestContext } from "node:test";
-import { describeReference, isPublicAddress, prepareReference, readReference } from "../src/references.ts";
+import { prepareReference, readReference } from "../src/references.ts";
+import { isPublicAddress } from "../src/remote-reference.ts";
 
 const png = Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAAAXNSR0IArs4c6QAAAARnQU1BAACxjwv8YQUAAAAJcEhZcwAADsMAAA7DAcdvqGQAAAANSURBVBhXY/jPwPAfAAUAAf+mXJtdAAAAAElFTkSuQmCC", "base64");
 const webp = Buffer.from("UklGRhwAAABXRUJQVlA4TA8AAAAvAAAAAAcQ/Y/+ByKi/wEA", "base64");
@@ -95,7 +96,6 @@ test("local preflight is canonical and local reads request permission before rea
   const reference = await prepareReference(root, "image.data", false);
   const absolute = path.replaceAll("\\", "/");
   assert.deepEqual(reference, { kind: "file", path, directory: root, external: false, externalResources: [], resources: ["image.data", absolute] });
-  assert.equal(describeReference(reference), path);
   const permissions: unknown[] = [];
   const image = await readReference(reference, signal(), limit, async (action, resources, save) => {
     permissions.push([action, resources, save]);
@@ -134,7 +134,7 @@ test("canonical absolute paths inside a linked Location do not need external per
   await writeFile(image, png);
   for (const path of [image, "image.png"]) {
     const actions: string[] = [];
-    const ref = await prepareReference(alias, path, false);
+    const ref = await prepareReference(alias, path, false, alias, root);
     await readReference(ref, signal(), limit, async action => { actions.push(action); });
     assert.deepEqual(actions, ["read"]);
   }
@@ -214,7 +214,7 @@ test("canonical file paths are revalidated after permission even with external o
   await writeFile(join(folder, "image.png"), png);
   await writeFile(join(outside, "image.png"), png);
   if (!(await link(t, outside, join(root, "probe")))) return;
-  const reference = await prepareReference(root, "folder/image.png", true);
+  const reference = await prepareReference(root, "folder/image.png", true, root, root);
   await assert.rejects(readReference(reference, signal(), limit, async () => {
     await rename(folder, join(root, "moved"));
     await link(t, outside, folder);
@@ -248,7 +248,6 @@ test("HTTPS preflight validates without filesystem, DNS, or network access", asy
   const net = network(t);
   const reference = await prepareReference("nonexistent-directory", "https://EXAMPLE.com/image.png?size=2#ignored", false);
   assert.deepEqual(reference, { kind: "https", url: "https://example.com/image.png?size=2" });
-  assert.equal(describeReference(reference), "https://example.com/image.png?size=2");
   assert.equal(net.lookup.mock.callCount(), 0);
   assert.equal(net.request.mock.callCount(), 0);
 });
@@ -457,23 +456,28 @@ test("remote failures never expose DNS, TLS, request, stream, or URL details and
   }
 });
 
-test("remote cancellation never exposes its reason before or during a request", async t => {
-  const net = network(t, [{ pending: "body" }]);
+test("remote cancellation redacts its reason before, during approval, and during a request", async t => {
+  const net = network(t, [{ status: 302, headers: { location: "/next" } }, { pending: "body" }]);
   const reference = await prepareReference("unused", "https://example.com/image.png?token=secret-query", false);
-  for (const early of [true, false]) {
+  for (const stage of ["early", "permission", "redirect permission", "body"]) {
     const controller = new AbortController();
-    if (early) controller.abort(new Error("secret-abort-reason"));
-    const rejected = assert.rejects(readReference(reference, controller.signal, limit, allow), (error: Error) => {
+    if (stage === "early") controller.abort(new Error("secret-abort-reason"));
+    const authorize = async (_action: string, [url]: string[]) => {
+      if (stage === "permission" || (stage === "redirect permission" && url?.endsWith("/next"))) {
+        return new Promise<void>(() => {});
+      }
+    };
+    const rejected = assert.rejects(readReference(reference, controller.signal, limit, authorize), (error: Error) => {
       assert.equal(error.name, "AbortError");
       assert.equal(error.message, "Reference download cancelled. No OpenAI request was made.");
       assert.equal(error.cause, undefined);
       assert.doesNotMatch(error.stack ?? "", /secret/);
       return true;
     });
-    if (!early) { await setImmediate(); controller.abort(new Error("secret-abort-reason")); }
+    if (stage !== "early") { await setImmediate(); controller.abort(new Error("secret-abort-reason")); }
     await rejected;
   }
-  assert.equal(net.requests.length, 1);
+  assert.equal(net.requests.length, 2);
 });
 
 test("cancellation while permission or DNS is pending never starts a request", async t => {
@@ -481,17 +485,20 @@ test("cancellation while permission or DNS is pending never starts a request", a
   const reference = await prepareReference("unused", "https://example.com/image.png", false);
   for (const stage of ["permission", "dns"]) {
     const controller = new AbortController();
-    const pending = Promise.withResolvers<never>();
+    const pending = Promise.withResolvers<{ address: string; family: number }[]>();
     const entered = Promise.withResolvers<void>();
     const hang = async () => { entered.resolve(); return pending.promise; };
     if (stage === "dns") net.lookup.mock.mockImplementation(hang);
-    const operation = readReference(reference, controller.signal, limit, stage === "permission" ? hang : allow);
+    const authorize = stage === "permission" ? async () => { await hang(); } : allow;
+    const operation = readReference(reference, controller.signal, limit, authorize);
     const rejected = assert.rejects(operation, { name: "AbortError" });
     await entered.promise;
     controller.abort();
     await rejected;
-    pending.reject(new Error("late error is handled"));
+    if (stage === "dns") pending.resolve([{ address: "8.8.8.8", family: 4 }]);
+    else pending.reject(new Error("late error is handled"));
   }
+  await setImmediate();
   assert.equal(net.request.mock.callCount(), 0);
 });
 

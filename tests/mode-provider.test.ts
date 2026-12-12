@@ -18,7 +18,7 @@ test("session mode filters both folded Chat tools and chronological Responses de
   let filter!: (event: SessionContext) => void | Promise<void>
   let images!: CommandDefinition
   const registered = await withSessionModes({
-    session: { async hook(name, callback) {
+    session: { async context() { return assert.fail("History without media should not load attachments") }, async hook(name, callback) {
       if (name === "context") filter = callback as typeof filter
       return registration
     } },

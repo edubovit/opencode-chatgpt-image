@@ -3,8 +3,7 @@ import { Buffer } from 'node:buffer';
 import { getEventListeners } from 'node:events';
 import { test } from 'node:test';
 import { ImageRequestError, imageCancellation, imageResponseMetadata, imageStatusError } from '../src/image-response.ts';
-
-const SECRET = 'private-token private-account private prompt private-request-id';
+import { SECRET, assertSafeError as safe } from './fixtures/image-transport.ts';
 
 test('request errors retain only allowlisted parameters and codes', async () => {
   const error = await imageStatusError('OpenAI', Response.json({ error: { type: 'invalid_request_error', code: 'missing_required_parameter', param: 'svg.model', message: SECRET } }, { status: 400 }), new AbortController().signal);
@@ -17,15 +16,7 @@ test('request errors retain only allowlisted parameters and codes', async () => 
   assert.equal(unknown.parameter, undefined);
   assert.equal(unknown.providerCode, undefined);
   safe(unknown);
-})
-
-function safe(error: ImageRequestError): void {
-  assert.ok(error instanceof Error);
-  assert.equal(error.cause, undefined);
-  assert.match(error.message, /not retried/);
-  for (const field of ['category', 'phase', 'outcome'] as const) assert.ok(error.message.includes(error[field]));
-  for (const value of [String(error.stack), JSON.stringify(error)]) assert.ok(!value.includes('private'));
-}
+});
 
 test('allowlists reported settings and numeric text/image/cache token usage without deriving totals or costs', () => {
   const result = imageResponseMetadata({
@@ -151,19 +142,41 @@ test('ignores oversized or malformed Retry-After values and validates error nume
   }
 });
 
+test('accepts a problem JSON response exactly at the 64 KiB error limit', async () => {
+  const json = JSON.stringify({ error: { code: 'insufficient_quota', message: SECRET } });
+  const bytes = Buffer.from(json.padEnd(64 * 1024));
+  const stream = new ReadableStream<Uint8Array>({
+    start(controller) {
+      controller.enqueue(bytes.subarray(0, 10));
+      controller.enqueue(bytes.subarray(10));
+      controller.close();
+    },
+  });
+  const headers = { 'content-type': 'application/problem+json; charset=UTF-8', 'content-length': String(bytes.length) };
+  const signal = new AbortController().signal;
+  const error = await imageStatusError('OpenAI', new Response(stream, { status: 429, headers }), signal);
+  assert.equal(error.category, 'quota');
+  assert.equal(stream.locked, false);
+  assert.equal(getEventListeners(signal, 'abort').length, 0);
+  safe(error);
+});
+
 test('bounds error JSON by declared and streamed length, cancels unread bodies and removes listeners', async () => {
-  for (const declared of [String(64 * 1024 + 1), '1']) {
+  const limit = 64 * 1024;
+  for (const [declared, chunks] of [[limit + 1, []], [1, [limit + 1]], [1, [limit, 1]]] as const) {
     let cancelled = false;
     let reads = 0;
     const signal = new AbortController().signal;
     const stream = new ReadableStream<Uint8Array>({
-      pull(controller) { reads++; controller.enqueue(Buffer.alloc(64 * 1024 + 1, 32)); },
+      pull(controller) { controller.enqueue(Buffer.alloc(chunks[reads++]!, 32)); },
       cancel() { cancelled = true; },
     }, { highWaterMark: 0 });
-    const error = await imageStatusError('OpenAI', new Response(stream, { status: 429, headers: { 'content-type': 'application/json', 'content-length': declared } }), signal);
+    const headers = { 'content-type': 'application/json', 'content-length': String(declared) };
+    const error = await imageStatusError('OpenAI', new Response(stream, { status: 429, headers }), signal);
     assert.equal(error.category, 'rate_limit_or_quota');
     assert.equal(cancelled, true);
-    assert.equal(reads, declared === '1' ? 1 : 0);
+    assert.equal(reads, chunks.length);
+    assert.equal(stream.locked, false);
     assert.equal(getEventListeners(signal, 'abort').length, 0);
     safe(error);
   }

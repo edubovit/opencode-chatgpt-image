@@ -1,18 +1,22 @@
 import type { BigIntStats } from "node:fs";
-import { lstat, mkdir, open, realpath, stat, unlink } from "node:fs/promises";
+import { lstat, mkdir, open, realpath, stat, unlink, type FileHandle } from "node:fs/promises";
 import { dirname, extname, isAbsolute, join, parse, relative, resolve, sep } from "node:path";
+import { referenceMime } from "./raster.ts";
 
 const referenceLimit = 10 * 1024 * 1024;
-const pngSignature = Buffer.from("89504e470d0a1a0a", "hex");
 const pendingOutputs = new Set<string>();
 
-function within(directory: string, path: string): boolean {
+export function within(directory: string, path: string): boolean {
   const difference = relative(directory, path);
   return difference !== ".." && !difference.startsWith(`..${sep}`) && !isAbsolute(difference);
 }
 
 function assertWithin(directory: string, path: string): void {
   if (!within(directory, path)) throw new Error(`Path must stay within the session directory: ${path}`);
+}
+
+export function nativePath(input: string): string {
+  return input.replace(/[/\\]/g, sep);
 }
 
 function validateInput(input: string): string {
@@ -22,7 +26,7 @@ function validateInput(input: string): string {
   if (/^[/\\]{2}[?.][/\\]/.test(input) || /^[a-z]:(?![/\\])/i.test(input)) {
     throw new Error(`Unsupported image path: ${input}`);
   }
-  const path = input.replace(/[/\\]/g, sep);
+  const path = nativePath(input);
   for (const part of path.slice(parse(path).root.length).split(sep)) {
     if (!part || part === "." || part === "..") continue;
     if (/[<>:"|?*\x00-\x1f]/.test(part) || /[. ]$/.test(part) ||
@@ -42,27 +46,28 @@ async function existing(path: string): Promise<BigIntStats | undefined> {
   }
 }
 
-async function sessionPath(directory: string, input: string, allowExternalReferences = false): Promise<{ root: string; path: string }> {
-  const value = validateInput(input);
+async function sessionPath(directory: string, input: string, root?: string, allowExternalReferences = false) {
   const base = resolve(directory);
-  const root = await realpath(base);
+  const path = resolve(base, validateInput(input));
+  root ??= await realpath(base);
   if (!(await stat(root)).isDirectory()) throw new Error(`Session directory is not a directory: ${directory}`);
-  const path = resolve(base, value);
   if (!allowExternalReferences && !within(base, path)) assertWithin(root, path);
-  return { root, path };
+  return { base, root, path };
 }
 
-export async function resolveOutputPath(directory: string, input: string, format = "png"): Promise<string> {
-  const { root, path } = await sessionPath(directory, input);
+export async function resolveOutputPath(directory: string, input: string, format = "png", root?: string): Promise<string> {
+  const { base, root: canonicalRoot, path } = await sessionPath(directory, input, root);
   const extensions = format === "jpeg" ? [".jpg", ".jpeg"] : [`.${format}`];
   if (!extensions.includes(extname(path).toLowerCase())) throw new Error(`Output path must end in ${extensions.join(" or ")}: ${input}`);
   let ancestor = dirname(path);
   while (!(await existing(ancestor))) ancestor = dirname(ancestor);
-  const canonical = await realpath(ancestor);
-  assertWithin(root, canonical);
-  if (!(await stat(canonical)).isDirectory()) throw new Error(`Output parent is not a directory: ${ancestor}`);
+  // Only initial preflight supplies a root. Reservations and writes resolve it afresh.
+  const knownRoot = root !== undefined && (ancestor === base || ancestor === root);
+  const canonical = knownRoot ? root : await realpath(ancestor);
+  assertWithin(canonicalRoot, canonical);
+  if (!knownRoot && !(await stat(canonical)).isDirectory()) throw new Error(`Output parent is not a directory: ${ancestor}`);
   const target = join(canonical, relative(ancestor, path));
-  assertWithin(root, target);
+  assertWithin(canonicalRoot, target);
   if (await existing(target)) throw new Error(`Output already exists; choose a different path: ${target}`);
   return target;
 }
@@ -90,50 +95,37 @@ export async function reserveOutputs(directory: string, requested: readonly stri
   }
 }
 
-export async function resolveReferencePath(directory: string, input: string, allowExternalReferences = false): Promise<string> {
+export async function resolveReferencePath(directory: string, input: string, allowExternalReferences = false, root?: string): Promise<string> {
   if (/^[/\\]{2}/.test(input)) throw new Error("Network reference paths are not supported");
-  const { root, path } = await sessionPath(directory, input, allowExternalReferences);
+  const { root: canonicalRoot, path } = await sessionPath(directory, input, root, allowExternalReferences);
   const canonical = await realpath(path);
-  if (!allowExternalReferences) assertWithin(root, canonical);
+  if (!allowExternalReferences) assertWithin(canonicalRoot, canonical);
   if (!(await stat(canonical)).isFile()) throw new Error(`Reference image must be a regular file: ${path}`);
   return canonical;
 }
 
-export function validPng(bytes: Buffer): boolean {
-  if (bytes.length < 57 || !bytes.subarray(0, 8).equals(pngSignature)
-    || bytes.readUInt32BE(8) !== 13 || bytes.toString("latin1", 12, 16) !== "IHDR") return false;
-  const width = bytes.readUInt32BE(16);
-  const height = bytes.readUInt32BE(20);
-  const depths: Record<number, readonly number[]> = { 0: [1, 2, 4, 8, 16], 2: [8, 16], 3: [1, 2, 4, 8], 4: [8, 16], 6: [8, 16] };
-  if (!width || !height || width > 0x7fffffff || height > 0x7fffffff
-    || !depths[bytes[25]!]?.includes(bytes[24]!)
-    || bytes[26] !== 0 || bytes[27] !== 0 || bytes[28]! > 1) return false;
-  let offset = 33;
-  let hasData = false;
-  while (offset + 12 <= bytes.length) {
-    const length = bytes.readUInt32BE(offset);
-    const type = bytes.toString("latin1", offset + 4, offset + 8);
-    if (length > bytes.length - offset - 12 || type === "IHDR") return false;
-    offset += length + 12;
-    if (type === "IDAT" && length > 0) hasData = true;
-    if (type === "IEND") return length === 0 && offset === bytes.length && hasData;
+async function readReferenceBytes(file: FileHandle, path: string, size: bigint, limit: number, signal: AbortSignal) {
+  signal.throwIfAborted();
+  const tooLarge = () => new Error(`Reference image exceeds the ${limit / 1024 / 1024} MiB limit: ${path}`);
+  if (size > limit) throw tooLarge();
+  // Leave one byte for detecting growth, so an unchanged file needs only one allocation.
+  let buffer = Buffer.allocUnsafe(Number(size) + 1);
+  let length = 0;
+  while (true) {
+    const { bytesRead } = await file.read(buffer, length, Math.min(256 * 1024, buffer.length - length));
+    signal.throwIfAborted();
+    if (bytesRead === 0) break;
+    length += bytesRead;
+    if (length > limit) throw tooLarge();
+    if (length === buffer.length) {
+      const expanded = Buffer.allocUnsafe(Math.min(limit + 1, Math.max(64 * 1024, length * 2)));
+      buffer.copy(expanded);
+      buffer = expanded;
+    }
   }
-  return false;
-}
-
-export function imageType(bytes: Buffer): string | undefined {
-  if (validPng(bytes)) return "image/png";
-  if (bytes.length >= 12 && bytes[0] === 0xff && bytes[1] === 0xd8 && bytes[2] === 0xff &&
-      bytes[bytes.length - 2] === 0xff && bytes[bytes.length - 1] === 0xd9) {
-    return "image/jpeg";
-  }
-  if (bytes.length >= 26 && bytes.toString("latin1", 0, 4) === "RIFF" &&
-      bytes.readUInt32LE(4) === bytes.length - 8 && bytes.toString("latin1", 8, 12) === "WEBP" &&
-      ["VP8 ", "VP8L", "VP8X"].includes(bytes.toString("latin1", 12, 16)) &&
-      bytes.readUInt32LE(16) > 0 && bytes.readUInt32LE(16) <= bytes.length - 20) {
-    return "image/webp";
-  }
-  return undefined;
+  if ((await file.stat()).size > limit) throw tooLarge();
+  signal.throwIfAborted();
+  return buffer.subarray(0, length);
 }
 
 export async function readReferenceFile(path: string, signal: AbortSignal, limit = referenceLimit, expectedCanonical?: string): Promise<{ bytes: Buffer; mime: string }> {
@@ -151,33 +143,13 @@ export async function readReferenceFile(path: string, signal: AbortSignal, limit
     if (!info.isFile()) throw new Error(`Reference image must be a regular file: ${path}`);
     if (info.dev !== before.dev || info.ino !== before.ino) throw new Error(`Reference image changed before it could be read: ${path}`);
     if (await realpath(path) !== canonical) throw new Error("Reference image path changed before it could be read");
-    if (info.size > limit) throw new Error(`Reference image exceeds the ${limit / 1024 / 1024} MiB limit: ${path}`);
-    const chunks: Buffer[] = [];
-    let size = 0;
-    while (true) {
-      signal.throwIfAborted();
-      const buffer = Buffer.allocUnsafe(Math.min(64 * 1024, limit + 1 - size));
-      const { bytesRead } = await file.read(buffer);
-      signal.throwIfAborted();
-      if (bytesRead === 0) break;
-      size += bytesRead;
-      if (size > limit) throw new Error(`Reference image exceeds the ${limit / 1024 / 1024} MiB limit: ${path}`);
-      chunks.push(buffer.subarray(0, bytesRead));
-    }
-    if ((await file.stat()).size > limit) throw new Error(`Reference image exceeds the ${limit / 1024 / 1024} MiB limit: ${path}`);
-    signal.throwIfAborted();
-    const bytes = Buffer.concat(chunks, size);
-    const type = imageType(bytes);
+    const bytes = await readReferenceBytes(file, path, info.size, limit, signal);
+    const type = referenceMime(bytes);
     if (!type) throw new Error(`Reference image must be a valid PNG, JPEG, or WebP image: ${path}`);
     return { bytes, mime: type };
   } finally {
     await file.close();
   }
-}
-
-export async function readReferenceImage(path: string, signal: AbortSignal): Promise<string> {
-  const image = await readReferenceFile(path, signal);
-  return `data:${image.mime};base64,${image.bytes.toString("base64")}`;
 }
 
 export async function writeImage(directory: string, path: string, bytes: Buffer, signal: AbortSignal, format = "png"): Promise<void> {

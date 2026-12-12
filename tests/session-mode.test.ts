@@ -18,7 +18,7 @@ async function fixture(defaultMode: ImageMode = "chatgpt", hasKey = true) {
   const calls: Route[] = []
   let executor: Info["execute"] = async () => ({ content: "generated" })
   const lifetime = new AbortController()
-  const tool = (route: Route): Info => ({
+  const tool = (route: Route): Info<Record<string, unknown>> => ({
     name: names[route], description: `${route} schema`, options: { codemode: false },
     input: { type: "object", properties: { output_path: { type: "string" } }, required: ["output_path"] },
     execute: (input, call) => { calls.push(route); return executor(input, call) },
