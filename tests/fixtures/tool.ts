@@ -21,6 +21,17 @@ export const credential = Credential.OAuth.make({
   access: "test-token", refresh: "test-refresh", expires: Date.now() + 3_600_000,
 })
 
+export const openAIIntegration: ImageContext["integration"]["get"] = async ({ integrationID }) => {
+  assert.equal(integrationID, "openai")
+  return {
+    location: { directory: "/test" },
+    data: {
+      id: integrationID, name: "OpenAI", connections: [connection],
+      methods: ["chatgpt-browser", "chatgpt-headless"].map(id => ({ type: "oauth" as const, id, label: id })),
+    },
+  }
+}
+
 export function imageResponse(bytes = png, count = 1) {
   return Response.json({ data: Array(count).fill({ b64_json: bytes.toString("base64") }) })
 }
@@ -72,6 +83,7 @@ async function world(t: TestContext, route: ImageRoute, allowExternalReferences:
       },
     },
     integration: {
+      get: route.name === "openai_image" ? noOAuth : openAIIntegration,
       connection: route.name === "openai_image" ? { active: noOAuth, resolve: noOAuth } : {
         async active() { return connection },
         async resolve() { credentialReads++; return credential },

@@ -13,12 +13,12 @@ Generate and edit images in an OpenCode session. Choose **ChatGPT subscription**
 
 ## Install
 
-This checkout targets **OpenCode 2.5.1**. With Node.js 24+ and npm installed, run:
+This checkout targets **OpenCode 2.6.0**. With Node.js 24+ and npm installed, run:
 
 ```sh
 git clone https://github.com/edubovit/opencode-chatgpt-image.git
 cd opencode-chatgpt-image
-npm ci --ignore-scripts
+npm ci --omit=dev --ignore-scripts
 ```
 
 In PowerShell, use `npm.cmd` if your execution policy blocks `npm.ps1`.
@@ -27,7 +27,7 @@ Choose **one** example below. Merge it into your global or project `opencode.jso
 
 ### Subscription only
 
-In `/connect`, choose **OpenAI** and sign in with **Codex browser (legacy)** or **Codex device code (legacy)**. OpenCode manages the login and refreshes it. Shared identities, the newer **Sign in with ChatGPT** plan-sharing login, and API keys do not work on this route.
+In `/connect`, choose **OpenAI** and sign in with **Codex browser (legacy)** or **Codex device code (legacy)**. OpenCode manages the login and refreshes it. A company identity can hide these options while an older personal login remains saved. The plugin refuses to use that login when its method is unavailable. Shared identities, **Sign in with ChatGPT** plan sharing, and API keys do not work on this route.
 
 ```json
 {
@@ -93,9 +93,13 @@ Invalid configuration disables both tools and `/images` until corrected. **Upgra
 
 In an existing session, **Ctrl+P → Images** offers **Use ChatGPT subscription**, **Use paid OpenAI API**, **Disable image tools**, and **Image tools status** without submitting or clearing a draft. Status notifications are live and do not add chat messages.
 
-Switching affects new calls. A call already executing, even one waiting for approval, stays on its original route. Use OpenCode's stop action to cancel. New and child sessions start with the configured default. Reloading the plugin clears overrides. After moving a session, check `/images status`: the destination Location may have its own previous selection.
+Switching affects new calls. A call already executing, even one waiting for approval, stays on its original route. Use OpenCode's stop action to cancel. New and child sessions start with the configured default. Reloading the plugin or its Location clears overrides and cancels outstanding plugin work. After moving a session, check `/images status`: the destination Location may have its own previous selection.
 
-While loaded, the plugin hides the native `generate_image` tool, including in Code Mode, even when off or misconfigured. To keep the native generator disabled if the plugin is removed or fails to load, add `"-opencode.tool.image-generate"` to the existing `plugins` array.
+### How this fits with OpenCode 2.6
+
+OpenCode's native `generate_image` now accepts 16 references, `aspect` and `resolution`, and saves multiple returned images. This plugin provides explicit per-session billing, a single foreground request, model-specific edit and output controls, and exclusive writes. Use `size` and `orientation` on the API route. Describe the composition in the prompt on the subscription route.
+
+While loaded, the plugin hides `generate_image` even when off or misconfigured. Its own tools must be called directly; calls inside Code Mode's `execute` are rejected. To use the native generator and its background jobs, remove the plugin registration. To keep native generation disabled independently, add `"-opencode.tool.image-generate"` to the existing `plugins` array.
 
 ### Files and references
 
@@ -106,6 +110,8 @@ Any nonempty `reference_images` array selects editing, even if the references su
 - **Chat attachments:** Paste or attach PNG, JPEG or WebP images to a message. The agent can use exact `attachment:` handles from the tool's `reference_images` description. It lists up to 32 recent matches from the active request. Handles refer to stored message/file slots, not `[Image N]` labels. OpenCode may resize uploads. Reattach missing images; drafts, stashes, other sessions and compacted-away files are unavailable.
 - **Local files:** Use PNG, JPEG or WebP paths. External files require `allowExternalReferences` and additional permission. This option does not change where outputs can be saved.
 - **Public HTTPS URLs:** Each URL and redirect needs `webfetch` permission. Downloads reject credentials, HTTP, private addresses and unsafe redirects. Query strings and wildcard URLs are checked in full but are not proposed as saved approvals.
+
+With OpenCode's optional `experimental.media_blob`, enable the desired image mode **before attaching** images. The plugin matches visible media to recent uploads in memory. Reattach images after a plugin reload or if a handle is missing. With `experimental.session_asset`, OpenCode indexes returned images as tool attachments.
 
 For revisions, start with the latest accepted raster result. Identify the role of each additional image by upload order and say what to preserve. For example: “Use image 1 for the portrait, image 2 for the lighting. Keep my glasses and hair. Make five variations of the same scene.” API `n` produces variations of **one** prompt. Use separate calls for distinct scenes.
 
@@ -158,7 +164,7 @@ The saved files contain the full results. Preview support, animation and model-s
 
 ## Approvals and failures
 
-- Prompts and approved references go to OpenAI. `chatgpt_image` and `openai_image` use model IDs as permission resources. Native `generate_image` rules do not cover them. Managed `tool.use` policies can target `chatgpt_image:*` or `openai_image:*`.
+- Prompts and approved references go to OpenAI. `chatgpt_image` and `openai_image` use model IDs as permission resources. Rules can allow requests without a prompt. Native `generate_image` rules and provider catalog filters do not govern these direct HTTP calls. Managed `tool.use` policies can target `chatgpt_image:*` or `openai_image:*`.
 - Writes require `edit`. Local inputs and attachment handles require `read`; external files also require `external_directory`. For local files, a deny on the requested or resolved path applies. With deny-by-default rules, allow both the Location-relative and canonical absolute forms. **Allow always** proposes the canonical path only, so a relative `ask` rule may still prompt.
 - The plugin checks and reserves all output paths before submission. A separate process can still create a file during generation. If a batch fails while saving, completed files remain and the error lists them.
 - Requests have a five-minute deadline. After submission, stopping, timing out or encountering a server or save failure may still cost quota or money. **Check saved files and provider usage before requesting another generation.**

@@ -1,8 +1,8 @@
-import { Plugin } from "@opencode/plugin/tui"
+import type { Plugin } from "@opencode/plugin/tui"
 import { subscribeImageToggle } from "./src/toggle-rpc.ts"
 import { registerImageCommands } from "./src/tui-commands.ts"
 
-export default Plugin.define({
+export default {
   id: "opencode-chatgpt-image",
   setup(context) {
     const disposeCommands = registerImageCommands(context)
@@ -12,4 +12,4 @@ export default Plugin.define({
       unsubscribe()
     }
   },
-})
+} satisfies Plugin.Definition

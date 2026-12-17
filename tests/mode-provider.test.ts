@@ -1,12 +1,12 @@
 import assert from "node:assert/strict"
 import { test } from "node:test"
-import { ai, LanguageModel, Message } from "@opencode/ai/effect"
+import { ai, type LanguageModel, Message } from "@opencode/ai/effect"
 import { openai } from "@opencode/ai/providers/openai"
 import { compileRequest } from "@opencode/ai/testing"
 import type { CommandDefinition } from "@opencode/plugin/promise/command"
 import type { SessionContext } from "@opencode/plugin/promise/session"
 import { Effect } from "effect"
-import { withSessionModes } from "../src/session-mode.ts"
+import { createImageSessions, withSessionModes } from "../src/session-mode.ts"
 
 test("session mode filters both folded Chat tools and chronological Responses declarations", async t => {
   t.mock.method(globalThis, "fetch", () => assert.fail("Compiling a request must not dispatch it"))
@@ -24,7 +24,7 @@ test("session mode filters both folded Chat tools and chronological Responses de
     } },
     command: { async transform(edit) { edit({ add(command) { images = command } }); return registration } },
     rpc: { async register() { return { ...registration, events: { async emit() {} } } } },
-  }, { chatgpt: tool(chatgpt), api: tool(api) }, "off", new AbortController().signal)
+  }, { chatgpt: tool(chatgpt), api: tool(api) }, createImageSessions("off"))
 
   const note = "Keep this instruction from the earlier turn."
   const history = [
@@ -48,7 +48,8 @@ test("session mode filters both folded Chat tools and chronological Responses de
   ]
   const provider = openai({ apiKey: false, baseURL: "https://unused.invalid/v1" })
   const chatModel = provider.model("fixture", { api: "chat-completions" })
-  const responses = LanguageModel.update(provider.model("fixture", { api: "responses" }), {
+  const responses = provider.model("fixture", {
+    api: "responses",
     capabilities: { tools: { updates: ["add", "replace"] } },
   })
   const sessionID = "ses_fixture" as SessionContext["sessionID"]

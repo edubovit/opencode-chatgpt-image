@@ -65,10 +65,11 @@ export default Plugin.define({
           references = images?.length ?? 0;
           if (images?.some((image, index) => image.image_url !== `data:image/png;base64,${expectedImages[index]}`)) throw new Error('ChatGPT edit upload failed.');
         }
+        const batch = api && !edit && request.prompt === 'synthetic batch';
         if (api) {
           const extra = request.output_format === 'svg' || request.output_format === 'gif';
           if (request.model !== 'gpt-image-2.6-sunburst' || request.quality !== 'max' || request.size !== (extra ? 'auto' : '3840x2160')
-            || (!extra && request.output_format !== 'png') || Number(request.n) !== 1 || 'stream' in request || 'orientation' in request
+            || (!extra && request.output_format !== 'png') || Number(request.n) !== (batch ? 2 : 1) || 'stream' in request || 'orientation' in request
             || request.background !== (edit ? 'transparent' : 'auto')) throw new Error('Synthetic API image request fields failed.');
           if ((extra || edit) && request.complexity !== 'low') throw new Error('Complexity not forwarded.');
           if (edit ? 'moderation' in request : request.moderation !== 'low') throw new Error('Generation-only default was not preserved or cleared correctly.');
@@ -92,8 +93,10 @@ export default Plugin.define({
           const released = await original(`${origin}/image-release`, { signal: init?.signal, redirect: 'error' });
           if (!released.ok) throw new Error('Synthetic running image was not released.');
         }
+        const image = request.output_format === 'svg' ? svgFixture.toString('base64') : request.output_format === 'gif' ? gifFixture.toString('base64') : PNG;
         return Response.json({
-          data: [{ b64_json: request.output_format === 'svg' ? svgFixture.toString('base64') : request.output_format === 'gif' ? gifFixture.toString('base64') : PNG }], size: '1x1', quality: 'low', output_format: request.output_format ?? 'png', background: edit ? 'transparent' : 'opaque',
+          data: (batch ? [image, expectedImages[1]] : [image]).map(b64_json => ({ b64_json })),
+          size: '1x1', quality: 'low', output_format: request.output_format ?? 'png', background: edit ? 'transparent' : 'opaque',
           model: 'synthetic-unverified-model', api_key: token,
           usage: {
             input_tokens: 7, output_tokens: 11, total_tokens: 18,

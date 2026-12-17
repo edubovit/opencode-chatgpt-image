@@ -123,7 +123,8 @@ test("external files require the opt-in and both canonical directory and file pe
   await assert.rejects(prepareReference(root, "alias/image.png", false), /within the session directory/);
   permissions.length = 0;
   await readReference(await prepareReference(root, "alias/image.png", true), signal(), limit, authorize);
-  assert.deepEqual(permissions, [["external_directory", [glob], [glob]], ["read", ["alias/image.png", absolute], [absolute]]]);
+  const requested = join(root, "alias", "image.png").replaceAll("\\", "/");
+  assert.deepEqual(permissions, [["external_directory", [glob], [glob]], ["read", ["alias/image.png", absolute, requested], [absolute]]]);
 });
 
 test("canonical absolute paths inside a linked Location do not need external permission", async t => {
@@ -221,7 +222,7 @@ test("canonical file paths are revalidated after permission even with external o
   }), /within the session directory|path changed/);
 });
 
-test("an internal link checks both relative names but saves only the canonical absolute file", async t => {
+test("an internal link checks both relative and absolute names but saves only the canonical absolute file", async t => {
   const { root } = await workspace(t);
   const folder = join(root, "files");
   const path = join(folder, "photo.png");
@@ -229,10 +230,11 @@ test("an internal link checks both relative names but saves only the canonical a
   await writeFile(path, png);
   if (!(await link(t, folder, join(root, "alias")))) return;
   const reference = await prepareReference(root, "alias\\photo.png", false);
+  const requested = join(root, "alias", "photo.png").replaceAll("\\", "/");
   const absolute = path.replaceAll("\\", "/");
   await readReference(reference, signal(), limit, async (action, resources, save) => {
     assert.equal(action, "read");
-    assert.deepEqual(resources, ["alias/photo.png", "files/photo.png", absolute]);
+    assert.deepEqual(resources, ["alias/photo.png", "files/photo.png", requested, absolute]);
     assert.deepEqual(save, [absolute]);
   });
 });

@@ -151,6 +151,33 @@ test("API uploads multiple attachments in selected order and an attached PNG mas
   assert.equal((result.metadata?.output_paths as string[]).length, 2)
 })
 
+for (const action of ["read", "edit"]) {
+  test(`an absolute ${action} deny on an in-tree directory alias blocks dispatch`, async t => {
+    const f = await apiTool(t)
+    const folder = join(f.directory, "files")
+    const alias = join(f.directory, "alias")
+    await mkdir(folder)
+    try { await symlink(folder, alias, process.platform === "win32" ? "junction" : "dir") }
+    catch (error) {
+      if (!["EPERM", "EACCES", "ENOSYS", "ENOTSUP"].includes((error as NodeJS.ErrnoException).code ?? "")) throw error
+      return t.skip("Directory link creation unavailable")
+    }
+
+    const path = join(folder, "image.png")
+    if (action === "read") await writeFile(path, png)
+    const requested = join(alias, "image.png").replaceAll("\\", "/")
+    const denial = new Error(`${action} denied`)
+    f.permission(async input => {
+      if (input.action === action && input.resources.includes(requested)) throw denial
+    })
+    const input = action === "read" ? { reference_images: ["alias/image.png"] } : { output_path: "alias/image.png" }
+    await assert.rejects(f.run({ ...defaultInput, ...input }), error => error === denial)
+    assert.equal(f.requests.length, 0)
+    assert.deepEqual(f.permissions.at(-1)?.save, [path.replaceAll("\\", "/")])
+    await assert.rejects(lstat(action === "read" ? join(f.directory, defaultInput.output_path) : path), { code: "ENOENT" })
+  })
+}
+
 test("reference ancestors are revalidated after permission approval before uploading", async t => {
   const f = await apiTool(t)
   const outside = await tempDirectory(t)

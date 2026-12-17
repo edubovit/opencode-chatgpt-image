@@ -6,9 +6,9 @@ import { array, check, object, providerID, SmokeError, type Json, type ObjectVal
 export type Route = 'chatgpt' | 'api';
 export type SessionMode = Route | 'off';
 export type Scenario = {
-  operation: 'generate' | 'edit' | 'deny' | 'deny-read' | 'deny-model' | 'cancel' | 'probe' | 'catalog-reload'
-    | 'code-mode' | 'forged' | 'stale' | 'stale-native' | 'nested' | 'inflight' | 'switched' | 'rejected'
-    | 'foreign-attachment' | 'singular-reference' | 'null-references' | 'null-count' | 'svg' | 'gif';
+  operation: 'generate' | 'edit' | 'deny' | 'deny-read' | 'deny-model' | 'deny-policy' | 'cancel' | 'probe' | 'catalog-reload'
+    | 'code-mode' | 'code-call' | 'forged' | 'stale' | 'stale-native' | 'nested' | 'inflight' | 'switched' | 'rejected'
+    | 'foreign-attachment' | 'singular-reference' | 'null-references' | 'null-count' | 'svg' | 'gif' | 'identity' | 'batch';
   route: Route;
   requests: ObjectValue[];
   callID?: string;
@@ -23,7 +23,7 @@ const imageToolNames = [nativeTool, 'experimental_image_generate', ...customTool
 export const apiKey = 'synthetic-api-key-never-live';
 export const oauthToken = 'synthetic-oauth-access-never-live';
 // Distinct from each other and generate.png so repeated or reordered uploads fail.
-const attachmentPNGs = [
+export const attachmentPNGs = [
   'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAAAXNSR0IArs4c6QAAAARnQU1BAACxjwv8YQUAAAAJcEhZcwAADsMAAA7DAcdvqGQAAAANSURBVBhXY/jPwPAfAAUAAf+mXJtdAAAAAElFTkSuQmCC',
   'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGP4//8/AwAI/AL+p5qgoAAAAABJRU5ErkJggg==',
 ];
@@ -91,6 +91,7 @@ function imageArguments({ operation, route }: Scenario, handles: string[]): obje
   const edit = route === 'api' ? { moderation: null } : {};
   switch (operation) {
     case 'nested': return {};
+    case 'batch': return { ...image, prompt: 'synthetic batch', n: 2 };
     case 'cancel': return { ...image, prompt: 'synthetic cancellation' };
     case 'inflight': return { ...image, prompt: 'synthetic inflight' };
     case 'rejected': return { ...image, prompt: 'synthetic rejection' };
@@ -210,9 +211,11 @@ export class SyntheticProvider {
       }, 'tool_calls');
     };
     const first = scenario.requests.length === 1;
-    if (operation === 'code-mode' && first) {
+    if ((operation === 'code-mode' || operation === 'code-call') && first) {
       check(array(payload.tools).some(item => object(object(item).function).name === 'execute'), 'Catalog probe was not offered Code Mode.');
-      const code = `const paths = ${JSON.stringify(imageToolNames.map(name => `tools.${name}`))}; return "image-catalog:" + paths.filter(path => search({query: path}).items.some(item => item.path === path)).join(",");`;
+      const code = operation === 'code-mode'
+        ? `const paths = ${JSON.stringify(imageToolNames.map(name => `tools.${name}`))}; return "image-catalog:" + paths.filter(path => search({query: path}).items.some(item => item.path === path)).join(",");`
+        : `try { await tools.${toolsByRoute[scenario.route]}({prompt: "synthetic code call", output_path: "code-call.png"}); return "completed" } catch (error) { return error.message }`;
       callTool('execute', { code });
       return;
     }

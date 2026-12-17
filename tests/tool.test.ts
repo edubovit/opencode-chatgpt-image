@@ -110,6 +110,25 @@ test("account-resolution failure does not write output or dispatch a request", a
   await assert.rejects(readFile(join(f.directory, defaultInput.output_path)), { code: "ENOENT" })
 })
 
+for (const when of ["before resolution", "during progress"] as const) {
+  test(`a company identity taking over ${when} blocks a retained personal Codex login`, async t => {
+    const f = await subscriptionTool(t)
+    const get = f.ctx.integration.get
+    const takeover = () => {
+      f.ctx.integration.get = async (...args) => {
+        const info = await get(...args)
+        info.data.methods = [{ type: "oauth", id: "identity:company", label: "Company SSO" }]
+        return info
+      }
+    }
+    if (when === "before resolution") takeover()
+    else t.mock.method(f.call, "progress", async () => takeover())
+    await assert.rejects(f.run(), /Codex browser or device|account changed/)
+    assert.equal(f.credentialReads, when === "before resolution" ? 0 : 1)
+    assert.equal(f.requests.length, 0)
+  })
+}
+
 test("subscription rejects an account switch during progress without refreshing a replacement", async t => {
   const f = await subscriptionTool(t)
   let selected = connection

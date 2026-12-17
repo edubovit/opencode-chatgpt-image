@@ -1,10 +1,10 @@
-import { Plugin } from "@opencode/plugin"
+import type { Plugin } from "@opencode/plugin/promise/plugin"
 import { createImageTool } from "./src/tool.ts"
 import { parseConfig, type PluginConfig } from "./src/config.ts"
-import { withSessionModes } from "./src/session-mode.ts"
+import { createImageSessions, withSessionModes } from "./src/session-mode.ts"
 import { nativeImageTools, rawInput, registerImageCatalog } from "./src/tool-catalog.ts"
 
-export default Plugin.define({
+export default {
   id: "opencode-chatgpt-image",
   async setup(ctx) {
     await ctx.tool.transform(editor => {
@@ -25,16 +25,18 @@ export default Plugin.define({
       console.warn("[opencode-chatgpt-image] Invalid configuration; image tools disabled. Check defaultMode, apiKey, defaults and allowExternalReferences. Remove the old mode and enabledByDefault options.")
       return
     }
-    const lifetime = new AbortController()
     const { apiKey, defaults, allowExternalReferences, defaultMode } = config
-    const chatgpt = createImageTool(ctx, lifetime.signal, { name: "chatgpt_image" }, { allowExternalReferences })
+    const sessions = createImageSessions(defaultMode)
+    const options = { allowExternalReferences, media: sessions.media }
+    const chatgpt = createImageTool(ctx, sessions.signal, { name: "chatgpt_image" }, options)
     const api = apiKey
-      ? createImageTool(ctx, lifetime.signal, { name: "openai_image", apiKey, defaults }, { allowExternalReferences })
+      ? createImageTool(ctx, sessions.signal, { name: "openai_image", apiKey, defaults }, options)
       : undefined
-    const tools = await withSessionModes(ctx, { chatgpt, api }, defaultMode, lifetime.signal)
+    const tools = await withSessionModes(ctx, { chatgpt, api }, sessions)
     await ctx.tool.transform(editor => {
       for (const tool of tools) editor.add({ ...tool, input: { ...rawInput } })
     })
-    return () => lifetime.abort()
+    void sessions.watch(ctx)
+    return sessions.dispose
   },
-})
+} satisfies Plugin

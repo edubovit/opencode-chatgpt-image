@@ -1,4 +1,4 @@
-import { Rpc } from "@opencode/plugin/rpc"
+import type { Rpc } from "@opencode/plugin/rpc"
 import type { Plugin } from "@opencode/plugin/tui"
 import { imageModes, isImageMode, type ImageMode } from "./config.ts"
 
@@ -15,7 +15,7 @@ const labels: Record<ImageMode, string> = {
   api: "Paid OpenAI API",
 }
 
-export const ImageToggleRpc = Rpc.define({
+export const ImageToggleRpc = {
   id: "opencode-chatgpt-image.toggle",
   methods: {},
   events: {
@@ -32,7 +32,7 @@ export const ImageToggleRpc = Rpc.define({
       },
     },
   },
-})
+} as const satisfies Rpc.Definition
 
 function isToggleStatus(value: Record<string, unknown>): value is ToggleStatus {
   if (typeof value !== "object" || value === null || Array.isArray(value)) return false

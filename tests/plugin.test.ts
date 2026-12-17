@@ -37,6 +37,12 @@ function fixture(options: Context["options"]) {
   reload()
   const used = {
     options,
+    location: { directory: "/test" },
+    event: {
+      async *subscribe({ signal }: { signal: AbortSignal }) {
+        await new Promise<void>(resolve => signal.addEventListener("abort", () => resolve(), { once: true }))
+      },
+    },
     command: {
       async transform(callback: Parameters<Context["command"]["transform"]>[0]) {
         callback({ add(command) { commands.set(command.name, command) } })
@@ -72,7 +78,7 @@ function fixture(options: Context["options"]) {
   const ctx = new Proxy(used, {
     get(target, property) {
       if (property === "options") operations.push("options")
-      if (property === "options" || property === "tool" || property === "session" || property === "command" || property === "rpc") return target[property]
+      if (Object.hasOwn(target, property)) return target[property as keyof typeof target]
       return unused()
     },
   }) as unknown as Context

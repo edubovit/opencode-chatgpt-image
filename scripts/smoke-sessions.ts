@@ -12,15 +12,15 @@ import {
 type SmokePermission = { action: string; resource: string; effect?: 'allow' | 'deny' };
 export type Smoke = ReturnType<typeof createSmoke>;
 
-export function createSmoke(mode: Route, pluginDirectory: string) {
+export function createSmoke(mode: Route, pluginDirectory: string, media: boolean) {
   const account = `synthetic-${randomUUID()}`;
-  const host = new SmokeHost({ kind: 'server', pluginDirectory, network: SyntheticProvider.network(mode, account) });
+  const host = new SmokeHost({ kind: 'server', pluginDirectory, media, network: SyntheticProvider.network(mode, account) });
   const provider = new SyntheticProvider(host);
   const toolName = toolsByRoute[mode];
   const otherMode: Route = mode === 'api' ? 'chatgpt' : 'api';
   const imageModel = mode === 'api' ? 'gpt-image-2.6-sunburst' : 'gpt-image-2';
   const smoke = {
-    host, provider, mode, otherMode, account, toolName, imageModel, suppressionRequired: false,
+    host, provider, mode, otherMode, account, toolName, imageModel, media, suppressionRequired: false,
     absent, createSession, runScenario, toolState, command, inventory, waitForInventory, codeModeInventory, childInventory,
   };
 

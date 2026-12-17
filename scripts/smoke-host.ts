@@ -24,6 +24,7 @@ export type CommandError = 'CommandNotFoundError' | 'CommandExecutionError';
 type HostOptions = {
   kind: 'server' | 'tui';
   pluginDirectory: string;
+  media?: boolean;
   network: { token: string; account: string; oauthToken?: string; attachmentPNGs?: string[]; nestedTarget?: string };
 };
 
@@ -105,7 +106,7 @@ function isolatedEnvironment(root: string, password: string, tui: boolean): Node
   };
 }
 
-function syntheticConfig(origin: string, { kind, network }: HostOptions) {
+function syntheticConfig(origin: string, { kind, network, media }: HostOptions) {
   const images = kind === 'server';
   const models: ObjectValue = {
     synthetic: { capabilities: { tools: true, input: images ? ['text', 'image'] : ['text'], output: ['text'] }, limit: { context: 100_000, output: 4096 } },
@@ -125,6 +126,7 @@ function syntheticConfig(origin: string, { kind, network }: HostOptions) {
   }
   return {
     $schema: 'https://opencode.ai/config.json',
+    ...(media && { experimental: { media_blob: true, session_asset: true } }),
     plugins: [
       '-opencode.provider.ollama', '-opencode.provider.lmstudio', '-opencode.provider.vllm',
       { package: pathToFileURL(join(repository, 'tests/fixtures/network')).href, options: { ...network, origin } },
@@ -137,7 +139,11 @@ function syntheticConfig(origin: string, { kind, network }: HostOptions) {
         models,
       },
     },
-    policies: [{ action: 'provider.use', resource: '*', effect: 'deny' }, { action: 'provider.use', resource: providerID, effect: 'allow' }],
+    policies: [
+      { action: 'provider.use', resource: '*', effect: 'deny' },
+      { action: 'provider.use', resource: providerID, effect: 'allow' },
+      { action: 'tool.use', resource: 'edit:deny-policy.png', effect: 'deny' },
+    ],
     permissions, snapshots: false, formatter: false, compaction: { auto: false }, warming: false,
   };
 }
@@ -168,9 +174,12 @@ export class SmokeHost {
   }
 
   async start(): Promise<void> {
-    this.version = JSON.parse(await readFile(join(repository, 'package.json'), 'utf8')).dependencies['@opencode/plugin'];
-    const manifest = JSON.parse(await readFile(join(repository, 'node_modules', '@opencode', 'plugin', 'package.json'), 'utf8'));
-    check(manifest.version === this.version, 'Installed @opencode/plugin differs from the pinned baseline.');
+    const { devDependencies } = JSON.parse(await readFile(join(repository, 'package.json'), 'utf8'));
+    this.version = devDependencies['@opencode/plugin'];
+    for (const name of ['@opencode/plugin', '@opencode/ai']) {
+      const manifest = JSON.parse(await readFile(join(repository, 'node_modules', name, 'package.json'), 'utf8'));
+      check(manifest.version === this.version && devDependencies[name] === this.version, `${name} differs from the pinned SDK version.`);
+    }
     const tui = this.options.kind === 'tui';
     const root = await tempDirectory(tui ? 'image-tui-smoke-' : 'image-synthetic-smoke-');
     this.root = root;
@@ -213,13 +222,19 @@ export class SmokeHost {
     await this.checkModels();
   }
 
-  async configure(options?: object | '-opencode.tool.image-generate'): Promise<void> {
+  async configure(options?: object | '-opencode.tool.image-generate', identity?: 'oidc' | 'command'): Promise<void> {
     check(this.root && this.origin, 'Private host configuration requires an isolated directory and a listening provider.');
     const config = syntheticConfig(this.origin, this.options);
     const plugins: (string | object)[] = [...config.plugins];
     if (typeof options === 'string') plugins.push(options);
     else if (options) plugins.push({ package: pathToFileURL(this.options.pluginDirectory).href, options });
-    await writeFile(join(this.root, 'config', 'opencode.json'), JSON.stringify({ ...config, plugins }));
+    const company = identity === 'oidc'
+      ? { type: 'oidc', name: 'Synthetic SSO', issuer: this.origin, client_id: 'synthetic-only' }
+      : { type: 'command', name: 'Synthetic command', command: ['synthetic-must-never-run'] };
+    await writeFile(join(this.root, 'config', 'opencode.json'), JSON.stringify({
+      ...config, plugins,
+      ...(identity && { identities: { company }, providers: { ...config.providers, openai: { identity: 'company' } } }),
+    }));
   }
 
   async plugins(): Promise<ObjectValue[]> {

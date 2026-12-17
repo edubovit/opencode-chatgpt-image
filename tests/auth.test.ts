@@ -2,6 +2,7 @@ import assert from "node:assert/strict"
 import { test } from "node:test"
 import { Connection, Credential, Integration } from "@opencode/plugin"
 import { prepareCodexAuth, type Connections } from "../src/auth.ts"
+import { openAIIntegration } from "./fixtures/tool.ts"
 
 const connection = Connection.CredentialInfo.make({ type: "credential", id: Credential.ID.make("cred_test"), label: "Test", method: "oauth" })
 const shared = Connection.CredentialInfo.make({ ...connection, experimental: { identity: "secret-identity" } })
@@ -10,9 +11,13 @@ const credential = (method = "chatgpt-browser", metadata: Record<string, unknown
   expires: Date.now() + 3_600_000, metadata,
 })
 
+function prepare(connection: Connections, signal = new AbortController().signal) {
+  return prepareCodexAuth({ connection, get: openAIIntegration }, signal)
+}
+
 function createAuthResolver(connections: Connections) {
   return async () => {
-    const confirmAuth = await prepareCodexAuth(connections, new AbortController().signal)
+    const confirmAuth = await prepare(connections)
     return confirmAuth()
   }
 }
@@ -56,7 +61,7 @@ test("zero expiry means no lifetime supplied by the issuer", async () => {
 test("rejects a credential that expires while confirming the active account", async t => {
   t.mock.timers.enable({ apis: ["Date"], now: 1_000 })
   let selections = 0
-  const confirmAuth = await prepareCodexAuth({
+  const confirmAuth = await prepare({
     async active() {
       if (++selections === 2) t.mock.timers.tick(100)
       return connection
@@ -70,7 +75,7 @@ test("cancellation during active connection selection prevents credential resolu
   const controller = new AbortController()
   const selection = Promise.withResolvers<typeof connection>()
   let resolutions = 0
-  const pending = prepareCodexAuth({
+  const pending = prepare({
     active() { return selection.promise },
     async resolve() { resolutions++; return credential() },
   }, controller.signal)
@@ -103,12 +108,36 @@ test("rejects a shared identity before resolving or refreshing it", async () => 
 
 test("rejects a shared identity at confirmation even with the same credential ID", async () => {
   let active = connection
-  const confirmAuth = await prepareCodexAuth({
+  const confirmAuth = await prepare({
     async active() { return active },
     async resolve() { return credential() },
   }, new AbortController().signal)
   active = shared
   await assert.rejects(confirmAuth(), /account changed/)
+})
+
+test("the resolved login method itself must still be offered at confirmation", async () => {
+  const methods = await openAIIntegration({ integrationID: "openai" })
+  const confirm = await prepareCodexAuth({
+    async get() { return methods },
+    connection: { async active() { return connection }, async resolve() { return credential() } },
+  }, new AbortController().signal)
+  methods.data.methods = [{ type: "oauth", id: "chatgpt-headless", label: "Device only" }]
+  await assert.rejects(confirm(), /account changed/)
+})
+
+test("an integration lookup failure does not refresh or expose credentials", async () => {
+  let attempts = 0
+  await assert.rejects(prepareCodexAuth({
+    async get() { throw new Error("secret-identity") },
+    connection: { async active() { return connection }, async resolve() { attempts++; return credential() } },
+  }, new AbortController().signal), error => {
+    assert.ok(error instanceof Error)
+    assert.match(error.message, /could not confirm/i)
+    assert.doesNotMatch(error.stack ?? "", /secret-identity/)
+    return true
+  })
+  assert.equal(attempts, 0)
 })
 
 for (const active of [undefined, { type: "env", name: "OPENAI_API_KEY" }, { ...connection, method: "key" }, { ...connection, method: "external" }] as const) {

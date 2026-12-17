@@ -4,9 +4,9 @@ import { referenceMime } from "./raster.ts"
 import { canonicalBase64Size } from "./base64.ts"
 
 export type AttachmentMessages = Awaited<ReturnType<Plugin.Context["session"]["context"]>>
-const supported = ["image/png", "image/jpeg", "image/webp"]
+export const attachmentTypes = ["image/png", "image/jpeg", "image/webp"]
 const manifestLimit = 32
-type RequestImage = { messageID: string; image: number; mime: string; data: string }
+export type RequestImage = { messageID: string; image: number; mime: string; data: string }
 
 export function parseAttachment(source: string) {
   if (!/^attachment:/i.test(source)) return undefined
@@ -21,11 +21,13 @@ export function requestImages(messages: SessionContext["messages"]): RequestImag
     if (message.role !== "user" || !message.id || !/^msg_[A-Za-z0-9_-]{1,128}$/.test(message.id)) continue
     let image = 0
     for (const part of message.content) {
-      if (part.type !== "media" || !part.media.mediaType.startsWith("image/")) continue
+      if (part.type !== "media") continue
+      const mime = part.media.mediaType.toLowerCase()
+      if (!mime.startsWith("image/")) continue
       image++
-      if (!supported.includes(part.media.mediaType)) continue
+      if (!attachmentTypes.includes(mime)) continue
       const inline = part.media.inline()
-      if (inline) images.push({ messageID: message.id, image, mime: inline.mime, data: inline.base64 })
+      if (inline) images.push({ messageID: message.id, image, mime, data: inline.base64 })
     }
   }
   return images
@@ -70,7 +72,7 @@ export function readAttachment(reference: NonNullable<ReturnType<typeof parseAtt
   const message = messages.find(message => message.id === reference.messageID)
   const file = message?.type === "user" ? message.files?.[reference.index] : undefined
   if (!file) throw new Error("Attachment is unavailable in this session's active context. Ask the user to reattach it; no image request was made.")
-  if (!supported.includes(file.mime) || typeof file.data !== "string") {
+  if (!attachmentTypes.includes(file.mime) || typeof file.data !== "string") {
     throw new Error("Attachment must contain PNG, JPEG, or WebP image data.")
   }
   if (file.data.length > Math.ceil(limit / 3) * 4) throw new Error("Attachment exceeds the reference image byte limit.")

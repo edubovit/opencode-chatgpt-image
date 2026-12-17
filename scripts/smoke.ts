@@ -3,7 +3,7 @@ import { join, resolve } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { gifFixture, svgFixture } from '../tests/fixtures/formats.ts';
 import { array, check, object, pluginID, repository, SmokeError } from './smoke-host.ts';
-import { apiKey, continuation, customTools, nativeTool, nestedProbe, oauthToken, toolsByRoute, visible } from './smoke-provider.ts';
+import { apiKey, attachmentPNGs, continuation, customTools, nativeTool, nestedProbe, oauthToken, toolsByRoute, visible } from './smoke-provider.ts';
 import { createSmoke, type Smoke } from './smoke-sessions.ts';
 
 const png = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+ip1sAAAAASUVORK5CYII=', 'base64');
@@ -61,6 +61,59 @@ async function checkSessionModes(smoke: Smoke) {
   check(await inventory([], otherSession) && await inventory([]), 'Switching modes affected a different or new session.');
   await smoke.childInventory(session, []);
   return { session, otherSession };
+}
+
+async function checkCodeModeCalls({ host, mode, otherMode, provider, runScenario, absent }: Smoke, session: string) {
+  // Since 2.6.0 a direct tool can be callable by name even when search() omits it.
+  for (const route of [mode, otherMode]) {
+    host.stage = `Code Mode invocation of ${toolsByRoute[route]} while ${mode} is selected`;
+    const scenario = await runScenario(session, 'code-call', route);
+    check(provider.backendAttempts === 0, 'An image call inside execute reached the backend.');
+    await absent('code-call.png');
+    const { result } = continuation(scenario);
+    const expected = route === mode ? 'must be called directly' : 'Unknown tool';
+    check(String(result.content).includes(expected), `Expected Code Mode rejection: ${expected}.`);
+  }
+}
+
+async function checkLocationReload(smoke: Smoke, session: string) {
+  const { host, mode, provider } = smoke;
+  host.stage = 'captured call released after a full Location reload';
+  const attempts = provider.backendAttempts;
+  await smoke.runScenario(session, 'stale', mode, async () => {
+    await host.api('/api/location/reload', 'POST');
+    provider.statusOverrides.clear();
+    await host.checkPlugin();
+  });
+  check(provider.backendAttempts === attempts, 'An executor from a closed Location dispatched an image.');
+  check((await smoke.toolState(session)).status === 'error', 'The previous Location accepted a captured image call.');
+  await smoke.absent('stale.png');
+  await smoke.command(session, 'status');
+  check(await smoke.inventory([], session), 'Replacement Location retained the previous image mode.');
+}
+
+async function checkIdentityChange(smoke: Smoke) {
+  const { host, provider } = smoke;
+  for (const kind of ['oidc', 'command'] as const) {
+    host.stage = `${kind} identity replaces a saved personal Codex login`;
+    await host.configure({ defaultMode: 'chatgpt', apiKey }, kind);
+    await host.until(async () => {
+      const { methods, connections } = object(object(await host.api('/api/integration/openai')).data);
+      const offered = array(methods).map(object);
+      return array(connections).map(object).some(item => item.method === 'oauth')
+        && (kind === 'command' ? offered.length === 0 : offered.length === 1 && offered[0]?.id === 'identity:company');
+    }, 'Expected the saved OAuth connection to remain listed under the company identity.');
+    await smoke.waitForInventory([toolsByRoute.chatgpt], customTools);
+    provider.defaultMode = 'chatgpt';
+    provider.statusOverrides.clear();
+    const attempts = provider.backendAttempts;
+    const session = await smoke.createSession();
+    await smoke.runScenario(session, 'identity');
+    check(provider.backendAttempts === attempts, 'A company identity silently used the saved Codex account.');
+    const state = await smoke.toolState(session);
+    check(state.status === 'error' && String(object(state.error).message).includes('/connect'), 'Expected a direct Codex login error.');
+    await smoke.absent('identity.png');
+  }
 }
 
 async function checkHiddenAndStaleCalls(smoke: Smoke, session: string) {
@@ -140,6 +193,12 @@ async function checkGenerationAndEditing(smoke: Smoke, session: string, otherSes
     check(file && typeof file.uri === 'string' && file.uri.startsWith('data:image/'), 'Image attachment did not survive host normalization.');
     check(media?.role === 'user' && array(media.content).map(object).some(part => part.type === 'image_url' && object(part.image_url).url === file.uri),
       'Normalized image did not follow its tool result in the immediate next model request.');
+    if (smoke.media) {
+      const assets = object(await host.api(`/api/experimental/session/${session}/asset?source=tool&type=image`));
+      const asset = array(assets.data).map(object).find(item => item.callID === scenario.callID);
+      check(asset?.name === `${operation}.png` && asset.mime === 'image/png' && typeof asset.blobID === 'string',
+        'OpenCode did not index the tool attachment as a session image backed by a blob.');
+    }
     const metadata = object(state.metadata);
     if (mode === 'chatgpt') check(metadata.effective_model === null, 'Production result claimed an effective model.');
     check(metadata.requested_model === imageModel, 'Requested model was not preserved.');
@@ -185,19 +244,22 @@ async function checkPermissions(smoke: Smoke) {
   for (const [operation, action, resource, output] of [
     ['deny', 'edit', '*', 'restricted/deny.png'],
     ['deny-model', toolName, imageModel, 'deny-model.png'],
+    ['deny-policy', 'edit', 'deny-policy.png', 'deny-policy.png'],
     ['deny', 'edit', 'restricted/**', 'restricted/deny.png'],
     ['deny-read', 'read', 'restricted/**', 'deny-read.png'],
     ['deny', 'edit', absolute('restricted/deny.png'), 'restricted/deny.png'],
     ['deny-read', 'read', absolute('restricted/reference.png'), 'deny-read.png'],
   ] as const) {
     host.stage = `${action} permission denial for ${resource}`;
-    const denied = await smoke.createSession({ action, resource });
+    // The managed tool.use rule must win even when the session allows all edits.
+    const denied = await smoke.createSession(operation === 'deny-policy' ? undefined : { action, resource });
     await smoke.command(denied, mode);
     const before = provider.backendAttempts;
     await smoke.runScenario(denied, operation);
     check(provider.backendAttempts === before, 'Permission denial reached the image backend.');
     const state = await smoke.toolState(denied);
-    check(state.status === 'error' && String(object(state.error).message).includes(`Permission denied: ${action}`), 'Host did not store the expected permission denial.');
+    const expected = operation === 'deny-policy' ? 'Blocked by configuration policy' : `Permission denied: ${action}`;
+    check(state.status === 'error' && String(object(state.error).message).includes(expected), 'Host did not store the expected permission denial.');
     await smoke.absent(output);
   }
 }
@@ -236,7 +298,20 @@ async function checkRouteSwitching(smoke: Smoke, session: string) {
   await smoke.absent('rejected.png');
 }
 
-async function checkApiFormats({ host, runScenario, toolState }: Smoke, session: string) {
+async function checkApiFormats({ host, provider, runScenario, toolState }: Smoke, session: string) {
+  host.stage = 'two API results from one paid request';
+  const before = provider.backendAttempts;
+  const { media } = continuation(await runScenario(session, 'batch'));
+  const batch = await toolState(session);
+  check(batch.status === 'completed' && provider.backendAttempts === before + 1, 'Expected one request for the entire batch.');
+  const files = array(batch.content).map(object).filter(item => item.type === 'file');
+  const images = array(media?.content).map(object).filter(item => item.type === 'image_url');
+  check(files.length === 2 && images.length === 2, 'The host lost a batch attachment or its model continuation.');
+  for (const [i, name] of ['batch.png', 'batch-2.png'].entries()) {
+    const saved = await readFile(join(host.workspace, name));
+    check(saved.equals(i === 0 ? png : Buffer.from(attachmentPNGs[1]!, 'base64')), 'Batch output bytes were reordered or changed.');
+    check(files[i]?.name === name && files[i]?.uri === object(images[i]?.image_url).url, 'Batch attachment order changed.');
+  }
   for (const format of ['svg', 'gif'] as const) {
     host.stage = `synthetic ${format} output`;
     await runScenario(session, format);
@@ -318,15 +393,18 @@ async function checkRemoval(smoke: Smoke) {
 
 const args = process.argv.slice(2);
 const mode = args.includes('--api') ? 'api' : 'chatgpt';
-const directories = args.filter(argument => argument !== '--api');
-if (directories.length > 1 || directories.some(argument => argument.startsWith('--'))) throw new Error('Usage: smoke.ts [--api] [pluginDirectory]');
-const smoke = createSmoke(mode, directories[0] ? resolve(directories[0]) : repository);
+const media = args.includes('--media');
+const directories = args.filter(argument => argument !== '--api' && argument !== '--media');
+if (directories.length > 1 || directories.some(argument => argument.startsWith('--'))) throw new Error('Usage: smoke.ts [--api] [--media] [pluginDirectory]');
+const smoke = createSmoke(mode, directories[0] ? resolve(directories[0]) : repository, media);
 const { host } = smoke;
 try {
   await host.start();
   await activatePlugin(smoke);
   await configureCredentials(smoke);
   const { session, otherSession } = await checkSessionModes(smoke);
+  await checkCodeModeCalls(smoke, session);
+  await checkLocationReload(smoke, session);
   await checkHiddenAndStaleCalls(smoke, session);
   await checkNestedCalls(smoke);
   await checkInvalidInputs(smoke, session);
@@ -335,6 +413,7 @@ try {
   await checkPermissions(smoke);
   await checkRouteSwitching(smoke, session);
   if (mode === 'api') await checkApiFormats(smoke, session);
+  else await checkIdentityChange(smoke);
   await checkConfigReloads(smoke, session, otherSession);
   await checkRemoval(smoke);
 } catch (error) {
@@ -344,4 +423,4 @@ try {
   await host.close();
 }
 
-if (!process.exitCode) console.log(`SYNTHETIC ONLY — OpenCode ${host.version} (${mode}): same-session chatgpt/api/off switches, session/child isolation and exact public SSE status verified. Only the selected direct schema reached the model; neither custom tool leaked into Code Mode. Forged/stale calls made no image attempts; running calls kept their original route. ${mode === 'api' ? 'API ran without saved OAuth; missing ChatGPT login did not fall back.' : 'Both transports dispatched in one session with distinct synthetic credentials.'} Generation/edit, attachment continuation, permissions, cancellation and no-retry checks passed. Watched reload reset overrides; invalid config exposed no command or image tools; native suppression, removal and independent disable verified. Owned host and temporary state cleaned up. TUI pixels were not tested.`);
+if (!process.exitCode) console.log(`SYNTHETIC ONLY — OpenCode ${host.version} (${mode}${media ? ', media_blob + session_asset' : ''}): direct schemas, session isolation, SSE, Code Mode calls, stale calls across Location reload, permissions, generation/edit, attachments, cancellation and no retry passed. ${mode === 'api' ? 'API-only credentials, no fallback, batch, SVG and GIF verified.' : 'Distinct billing routes and retained Codex login under OIDC and command identities verified.'} Watched reload, invalid config, native suppression and removal passed. Owned host and temporary state cleaned up.`);

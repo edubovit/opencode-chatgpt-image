@@ -23,14 +23,21 @@
     "smoke:live": "node scripts/live-smoke.ts"
   },
   "dependencies": {
-    "@opencode/plugin": "2.5.1",
     "saxes": "6.0.0"
   },
   "devDependencies": {
-    "@opencode/ai": "2.5.1",
+    "@opencode/ai": "2.6.0",
+    "@opencode/plugin": "2.6.0",
     "@types/node": "24.19.5",
     "effect": "4.1.0",
     "typescript": "7.0.2"
+  },
+  "overrides": {
+    "@opencode/util@2.6.0": {
+      "glob": "15.0.5",
+      "minimatch": "11.0.13",
+      "tar": "8.1.9"
+    }
   },
   "engines": {
     "node": ">=24"

@@ -2,7 +2,7 @@ import { realpath } from "node:fs/promises"
 import { basename, extname, relative } from "node:path"
 import type { Plugin } from "@opencode/plugin"
 import type { Info, Result, ToolContext } from "@opencode/plugin/promise/tool"
-import { prepareCodexAuth, type Connections } from "./auth.ts"
+import { prepareCodexAuth, type CodexIntegration } from "./auth.ts"
 import { waitFor } from "./cancellation.ts"
 import { codexModel, codexRequestLimit, generateImage } from "./codex.ts"
 import { reserveOutputs, resolveOutputPath, writeImage } from "./files.ts"
@@ -10,15 +10,16 @@ import { ImageRequestError } from "./image-response.ts"
 import { apiRequestLimit, generateApiImages, type ApiImage, type ImageUpload } from "./openai.ts"
 import { fileResources, fileSave, prepareReference, readReference, type Reference } from "./references.ts"
 import { parseImageInput, toolDefinition, type ImageInput, type ImageRoute } from "./tool-input.ts"
+import type { SessionMedia } from "./session-media.ts"
 
 export type ImageContext = {
   location: { directory: string; workspaceID?: string; project: { id: string; directory: string } }
-  integration: { connection: Connections }
+  integration: CodexIntegration
   permission: Pick<Plugin.Context["permission"], "assert">
   session: Pick<Plugin.Context["session"], "get" | "context">
 }
 
-type ToolOptions = { allowExternalReferences: boolean; timeoutMs?: number; fetcher?: typeof fetch }
+type ToolOptions = { allowExternalReferences: boolean; media?: SessionMedia; timeoutMs?: number; fetcher?: typeof fetch }
 type ApiInput = Extract<ImageInput, { name: "openai_image" }>
 
 function apiSettings({ parameters, n, format }: ApiInput) {
@@ -56,7 +57,7 @@ function outputNames({ outputPath, n }: ImageInput) {
   return Array.from({ length: n }, (_, i) => i === 0 ? outputPath : `${stem}-${i + 1}${extension}`)
 }
 
-async function prepareCall(ctx: ImageContext, call: ToolContext, signal: AbortSignal, input: ImageInput, allowExternal: boolean) {
+async function prepareCall(ctx: ImageContext, call: ToolContext, signal: AbortSignal, input: ImageInput, { allowExternalReferences, media }: ToolOptions) {
   const { sessionID, agent, messageID, id } = call
   const getSession = () => waitFor(signal, () => ctx.session.get({ sessionID }, { signal })).catch(() => {
     throw new Error("OpenCode could not confirm the session Location. Check saved files and usage. Do not automatically retry.")
@@ -80,7 +81,7 @@ async function prepareCall(ctx: ImageContext, call: ToolContext, signal: AbortSi
   const root = await realpath(directory)
   const paths = outputNames(input)
   const outputs = await Promise.all(paths.map(path => resolveOutputPath(directory, path, input.format, root)))
-  const prepare = (source: string) => prepareReference(directory, source, allowExternal, worktree, root)
+  const prepare = (source: string) => prepareReference(directory, source, allowExternalReferences, worktree, root)
   const references = await Promise.all(input.references.map(prepare))
   const overlay = input.name === "openai_image" && input.overlay
     ? { kind: input.overlay.kind, reference: await prepare(input.overlay.source) }
@@ -98,6 +99,7 @@ async function prepareCall(ctx: ImageContext, call: ToolContext, signal: AbortSi
 
   let attachments: ReturnType<ImageContext["session"]["context"]> | undefined
   const loadAttachments = () => attachments ??= ctx.session.context({ sessionID }, { signal })
+    .then(messages => media?.restore(sessionID, messages) ?? messages)
   const read = (reference: Reference, limit: number) => readReference(reference, signal, limit, authorize, loadAttachments)
   return { directory, paths, outputs, references, overlay, read, checkLocation }
 }
@@ -115,7 +117,7 @@ async function loadInputs(ctx: ImageContext, input: ImageInput, { read, referenc
       if (remaining < 0) throw new Error("Encoded references exceed the 48 MiB Codex request limit.")
       images.push(prefix + bytes.toString("base64"))
     }
-    const confirmAuth = await waitFor(signal, () => prepareCodexAuth(ctx.integration.connection, signal))
+    const confirmAuth = await waitFor(signal, () => prepareCodexAuth(ctx.integration, signal))
     return { name: input.name, confirmAuth, request: { prompt: input.prompt, background: input.background, images } }
   }
 
@@ -166,8 +168,9 @@ function toolResult(input: ImageInput, paths: string[], images: ApiImage[]): Res
 
 export function createImageTool(
   ctx: ImageContext, lifetime: AbortSignal, route: ImageRoute,
-  { allowExternalReferences, timeoutMs = 300_000, fetcher = fetch }: ToolOptions,
+  options: ToolOptions,
 ): Info<Record<string, unknown>> {
+  const { timeoutMs = 300_000, fetcher = fetch } = options
   return {
     ...toolDefinition(route),
     async execute(value, call) {
@@ -181,7 +184,7 @@ export function createImageTool(
       let releaseOutputs: (() => void) | undefined
       let submitted = false
       try {
-        const prepared = await prepareCall(ctx, call, signal, input, allowExternalReferences)
+        const prepared = await prepareCall(ctx, call, signal, input, options)
         const { directory, paths, outputs, checkLocation } = prepared
         const ready = await loadInputs(ctx, input, prepared, signal)
         const progress = ready.name === "chatgpt_image" ? { output_path: outputs[0] } : { output_paths: [...outputs] }

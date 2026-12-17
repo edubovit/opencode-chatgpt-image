@@ -31,7 +31,7 @@ export function fileResources(directory: string, worktree: string, root: string,
     return slash(target);
   };
   const lexical = lexicalPath(directory, source);
-  return [...new Set([resource(directory, lexical), resource(root, path), slash(path)])];
+  return [...new Set([resource(directory, lexical), resource(root, path), slash(lexical), slash(path)])];
 }
 
 export function fileSave(paths: string[]): string[] {

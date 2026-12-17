@@ -3,7 +3,7 @@ import { test } from "node:test"
 import type { CommandDefinition, CommandInvocation } from "@opencode/plugin/promise/command"
 import type { SessionContext } from "@opencode/plugin/promise/session"
 import type { Info, ToolContext } from "@opencode/plugin/promise/tool"
-import { withSessionModes } from "../src/session-mode.ts"
+import { createImageSessions, withSessionModes } from "../src/session-mode.ts"
 import { imageModes, type ImageMode } from "../src/config.ts"
 
 type Context = Parameters<typeof withSessionModes>[0]
@@ -17,7 +17,7 @@ async function fixture(defaultMode: ImageMode = "chatgpt", hasKey = true) {
   const commands: CommandDefinition[] = []
   const calls: Route[] = []
   let executor: Info["execute"] = async () => ({ content: "generated" })
-  const lifetime = new AbortController()
+  const sessions = createImageSessions(defaultMode)
   const tool = (route: Route): Info<Record<string, unknown>> => ({
     name: names[route], description: `${route} schema`, options: { codemode: false },
     input: { type: "object", properties: { output_path: { type: "string" } }, required: ["output_path"] },
@@ -37,7 +37,7 @@ async function fixture(defaultMode: ImageMode = "chatgpt", hasKey = true) {
       async dispose() {},
     } } },
   } as unknown as Context
-  const tools = await withSessionModes(ctx, { chatgpt: tool("chatgpt"), api: hasKey ? tool("api") : undefined }, defaultMode, lifetime.signal)
+  const tools = await withSessionModes(ctx, { chatgpt: tool("chatgpt"), api: hasKey ? tool("api") : undefined }, sessions)
   const command = (id: string, text: string, extras: Partial<CommandInvocation["prompt"]> = {}) => commands[0]!.execute({
     sessionID: session(id), prompt: { text, ...extras }, delivery: "queue",
   })
@@ -55,12 +55,12 @@ async function fixture(defaultMode: ImageMode = "chatgpt", hasKey = true) {
     assert.deepEqual(event.options, {})
     return Object.keys(event.tools).filter(name => name !== "read")
   }
-  const execute = (id: string, route: Route) => tools.find(tool => tool.name === names[route])!.execute({ output_path: "out.png" }, {
+  const execute = (id: string, route: Route, codemode?: boolean) => tools.find(tool => tool.name === names[route])!.execute({ output_path: "out.png" }, {
     sessionID: session(id), agent: "build" as ToolContext["agent"], messageID: "msg_fake" as ToolContext["messageID"],
-    id: "call_fake" as ToolContext["id"], signal: new AbortController().signal, async progress() {},
+    id: "call_fake" as ToolContext["id"], codemode, signal: new AbortController().signal, async progress() {},
     tool: { call() { throw new Error("Unexpected nested tool call") } },
   })
-  return { hooks, notices, commands, lifetime, tools, command, visible, execute, calls,
+  return { hooks, notices, commands, sessions, tools, command, visible, execute, calls,
     executor(next: Info["execute"]) { executor = next } }
 }
 
@@ -165,6 +165,16 @@ test("captured executors check their own route at entry and never substitute ano
   assert.deepEqual(f.calls, ["chatgpt", "api"])
 })
 
+test("Code Mode cannot run a selected image tool by name even when it is offered directly", async () => {
+  const f = await fixture("off")
+  for (const route of ["api", "chatgpt"] as const) {
+    await f.command("ses_a", route)
+    assert.deepEqual(f.visible("ses_a"), [names[route]])
+    await assert.rejects(f.execute("ses_a", route, true), /must be called directly.*No image request was submitted/)
+  }
+  assert.deepEqual(f.calls, [])
+})
+
 test("changing the billing mode does not cancel or reroute an executor that already started", async () => {
   const f = await fixture("api")
   let finish!: (result: { content: string }) => void
@@ -181,7 +191,7 @@ for (const defaultMode of imageModes) {
   test(`unload revokes both old executors and reload uses default ${defaultMode}`, async () => {
     const previous = await fixture(defaultMode)
     await previous.command("ses_a", defaultMode === "api" ? "chatgpt" : "api")
-    previous.lifetime.abort()
+    previous.sessions.dispose()
     assert.deepEqual(previous.visible("ses_a"), [])
     for (const route of ["chatgpt", "api"] as const) await assert.rejects(previous.execute("ses_a", route), /cancelled/)
     await assert.rejects(previous.command("ses_a", "chatgpt"), /cancelled/)

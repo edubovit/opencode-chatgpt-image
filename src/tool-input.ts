@@ -7,7 +7,7 @@ export type ImageRoute =
 
 const promptLimit = 32_000
 const referenceLimits = { chatgpt_image: 5, openai_image: 16 }
-const pathAdvice = "Save new files in the server-local Location. Paths are relative to that directory, not cd or a paired machine. Workspace connectors are unsupported."
+const pathAdvice = "Call this tool directly outside Code Mode. Save new files in the server-local Location. Paths are relative to that directory, not cd or a paired machine. Workspace connectors are unsupported."
 const referenceAdvice = [
   "To use a chat image, copy its exact attachment: handle from reference_images. Never guess paths, use [Image N] labels or paste base64.",
   "Describe each image's role in reference_images order (image 1, image 2, etc.), what to preserve (identity, composition, colors) and what to change.",

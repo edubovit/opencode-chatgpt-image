@@ -3,12 +3,23 @@ import type { CodexAuth } from "./codex.ts"
 import { imageCancellation } from "./image-response.ts"
 
 export type Connections = Pick<Plugin.Context["integration"]["connection"], "active" | "resolve">
+export type CodexIntegration = Pick<Plugin.Context["integration"], "get"> & { connection: Connections }
 
-const loginHelp = "Connect OpenAI with a Codex browser or device login in /connect. API keys, shared identity connections, and Sign in with ChatGPT plan-sharing are not supported."
+const loginHelp = "Use an OpenAI Codex browser or device login in /connect where available. API keys, company identities, and Sign in with ChatGPT plan-sharing are not supported."
+const legacyMethods = ["chatgpt-browser", "chatgpt-headless"]
 
-function directOAuthConnection(connection: Awaited<ReturnType<Connections["active"]>>) {
+async function selection(integration: CodexIntegration, signal: AbortSignal) {
+  // An identity-managed integration can retain an active personal credential while hiding its login method.
+  const [connection, { data }] = await Promise.all([
+    integration.connection.active("openai"),
+    integration.get({ integrationID: "openai" }, { signal }),
+  ]).catch(() => {
+    throw new Error(`Could not confirm the active OpenAI login. ${loginHelp}`)
+  })
+  if (signal.aborted) throw imageCancellation(signal, "local")
   if (connection?.type !== "credential" || connection.method !== "oauth" || connection.experimental?.identity !== undefined) return
-  return connection
+  const offered = data.methods.flatMap(method => method.type === "oauth" && legacyMethods.includes(method.id) ? [method.id] : [])
+  if (offered.length) return { connection, offered }
 }
 
 function checkAccess({ access, expires }: Credential.OAuth) {
@@ -17,21 +28,16 @@ function checkAccess({ access, expires }: Credential.OAuth) {
   }
 }
 
-export async function prepareCodexAuth(connections: Connections, signal: AbortSignal): Promise<() => Promise<CodexAuth>> {
-  const active = await connections.active("openai").catch(() => {
-    throw new Error(`Could not read the active OpenAI connection. ${loginHelp}`)
-  })
-  if (signal.aborted) throw imageCancellation(signal, "local")
-  const connection = directOAuthConnection(active)
-  if (!connection) throw new Error(loginHelp)
-  const selectedID = connection.id
+export async function prepareCodexAuth(integration: CodexIntegration, signal: AbortSignal): Promise<() => Promise<CodexAuth>> {
+  const selected = await selection(integration, signal)
+  if (!selected) throw new Error(loginHelp)
 
-  const credential = await connections.resolve(connection).catch(() => {
+  const credential = await integration.connection.resolve(selected.connection).catch(() => {
     throw new Error(`OpenCode could not resolve or refresh the OpenAI credential. ${loginHelp}`)
   })
   if (
     credential?.type !== "oauth" ||
-    !["chatgpt-browser", "chatgpt-headless"].includes(credential.methodID) ||
+    !selected.offered.includes(credential.methodID) ||
     credential.metadata?.clientID !== undefined ||
     credential.metadata?.scopes !== undefined
   ) {
@@ -43,10 +49,8 @@ export async function prepareCodexAuth(connections: Connections, signal: AbortSi
     throw new Error(`The Codex account metadata is invalid. ${loginHelp}`)
   }
   return async () => {
-    const current = await connections.active("openai").catch(() => {
-      throw new Error("Could not confirm the active OpenAI account. No image request was sent.")
-    })
-    if (directOAuthConnection(current)?.id !== selectedID) {
+    const current = await selection(integration, signal)
+    if (current?.connection.id !== selected.connection.id || !current.offered.includes(credential.methodID)) {
       throw new Error("The active OpenAI account changed. Run the image tool again with the intended account selected.")
     }
     checkAccess(credential)

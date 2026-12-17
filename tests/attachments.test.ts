@@ -57,6 +57,12 @@ test("byte-backed inline media matches the stored base64 without reading a remot
   assert.match(attachmentManifest(messages, images), /"handle":"attachment:msg_photo:1","image":2/)
 })
 
+test("the asset media type matches the stored MIME even when the inline source uses mixed case", () => {
+  const images = requestImages([Message.make({ id: user.id, role: "user", content: [media(file.data, "Image/PNG")] })])
+  assert.deepEqual(images, [{ messageID: user.id, image: 1, mime: "image/png", data: file.data }])
+  assert.match(attachmentManifest(messages, images), /attachment:msg_photo:1/)
+})
+
 test("discovery matches the request's surviving bytes to their stored message and slot after deduplication or redaction", () => {
   const stored: AttachmentMessages = [
     { ...user, files: [file, file, { ...file, data: "other" }, { ...file, data: "removed" }] },

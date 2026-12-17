@@ -3,6 +3,7 @@ import type { ToolEntry } from "@opencode/ai/effect"
 import type { Plugin } from "@opencode/plugin"
 import type { SessionContext } from "@opencode/plugin/promise/session"
 import type { Info } from "@opencode/plugin/promise/tool"
+import type { SessionMedia } from "./session-media.ts"
 import { attachmentManifest, requestImages } from "./attachments.ts"
 import { waitFor } from "./cancellation.ts"
 
@@ -42,22 +43,23 @@ function filterImageTools(event: SessionContext, selected?: string) {
   }
 }
 
-async function addManifest(session: Session, event: SessionContext, field: { description: string }, lifetime: AbortSignal) {
+type Catalog = { lifetime: AbortSignal; media: SessionMedia; select(sessionID: string): Info<Record<string, unknown>> | undefined }
+
+async function addManifest(session: Session, event: SessionContext, field: { description: string }, { lifetime, media }: Catalog) {
   try {
     const images = requestImages(event.messages)
-    if (!images.length) return
+    if (!images.length) return media.release(event.sessionID)
     const signal = AbortSignal.any([lifetime, AbortSignal.timeout(5000)])
     const messages = await waitFor(signal, () => session.context({ sessionID: event.sessionID }, { signal }))
-    field.description += `\n${attachmentManifest(messages, images)}`
+    signal.throwIfAborted()
+    field.description += `\n${attachmentManifest(media.restore(event.sessionID, messages, images), images)}`
   } catch {
+    media.release(event.sessionID)
     field.description += "\nSession attachment list unavailable. Do not guess attachment handles or silently omit requested references."
   }
 }
 
-export async function registerImageCatalog(
-  session: Session,
-  active?: { lifetime: AbortSignal; select(sessionID: string): Info<Record<string, unknown>> | undefined },
-) {
+export async function registerImageCatalog(session: Session, active?: Catalog) {
   for (const hook of ["context", "compaction", "generate"] as const) {
     await session.hook(hook, event => {
       const selected = active && !active.lifetime.aborted ? active.select(event.sessionID) : undefined
@@ -67,9 +69,9 @@ export async function registerImageCatalog(
       if (!definition || !isDeepStrictEqual(definition.input, rawInput)) return
       definition.input = structuredClone(selected.input)
       if (hook === "compaction") return
-      // The Claude Agent bridge truncates tool descriptions, but forwards the parameter schema.
+      // Keep session-specific handles beside the argument that accepts them.
       const fields = definition.input.properties as { reference_images: { description: string } }
-      return addManifest(session, event, fields.reference_images, active.lifetime)
+      return addManifest(session, event, fields.reference_images, active)
     })
   }
 }
