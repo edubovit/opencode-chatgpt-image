@@ -22,7 +22,7 @@ const descriptions = {
     pathAdvice, referenceAdvice,
   ].join(" "),
   openai_image: [
-    "DEFAULTS: omitted fields inherit configured values. Any reference_images (even identity/style references) select editing: pass moderation:null.",
+    "DEFAULTS: omitted fields inherit configured values. Any reference_images (even identity/style references) select editing.",
     "Clear incompatible defaults with null: output_compression outside JPEG/WebP, frame_count and frame_duration_ms outside GIF, svg_model outside SVG, input_fidelity outside supported edits, complexity on older models.",
     "Override model, size, quality, output_format and n with compatible values, never null. Check before batching.",
     "Generate or edit only when the user requests an image. Billed to the OpenAI API. No subscription fallback or automatic retries.",
@@ -74,7 +74,7 @@ export function toolDefinition(route: ImageRoute) {
         reference_images: {
           type: "array", maxItems: limit, items: { type: "string", minLength: 1 },
           description: api
-            ? `Any nonempty list selects editing, even for identity or style. Pass moderation:null to clear the generation-only default. ${sources} Up to ${limit} images, each under 50 MB.`
+            ? `Any nonempty list selects editing, even for identity or style. ${sources} Up to ${limit} images, each under 50 MB.`
             : `${sources} Up to ${limit} images, 10 MiB each.`,
         },
         ...(api

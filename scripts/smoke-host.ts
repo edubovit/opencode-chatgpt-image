@@ -129,7 +129,7 @@ function syntheticConfig(origin: string, { kind, network, media }: HostOptions) 
     ...(media && { experimental: { media_blob: true, session_asset: true } }),
     plugins: [
       '-opencode.provider.ollama', '-opencode.provider.lmstudio', '-opencode.provider.vllm',
-      { package: pathToFileURL(join(repository, 'tests/fixtures/network')).href, options: { ...network, origin } },
+      { package: pathToFileURL(join(repository, 'tests/fixtures/network')).href, options: { ...network, origin, expectedModeration: media ? 'auto' : 'low' } },
     ],
     model: `${providerID}/synthetic`,
     providers: {

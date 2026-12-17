@@ -15,7 +15,7 @@ async function activatePlugin(smoke: Smoke) {
   host.stage = 'production plugin registration suppresses native image tool';
   const nativeSession = await smoke.createSession();
   const heldNative = await smoke.runScenario(nativeSession, 'stale-native', mode, async () => {
-    await host.configure({ defaultMode: 'off', apiKey, defaults: { moderation: 'low' } });
+    await host.configure({ defaultMode: 'off', apiKey, ...(smoke.media && { defaults: { moderation: 'auto' } }) });
     await waitForInventory([], customTools);
   });
   const native = await smoke.toolState(nativeSession, nativeTool);

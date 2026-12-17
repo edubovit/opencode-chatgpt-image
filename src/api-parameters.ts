@@ -46,7 +46,6 @@ export const apiParameterProperties: Record<string, ParameterSchema> = {
   frame_count: { type: "integer", minimum: 2, maximum: 64, description: "GIF only: number of frames. API default 9. Frame size, count and n share a server-enforced pixel budget; prefer size:auto." },
   frame_duration_ms: { type: "integer", minimum: 20, maximum: 2000, description: "GIF only: milliseconds per frame, rounded to nearest 10 ms. API default 200. Describe motion and loop in prompt." },
   output_compression: { type: "integer", minimum: 0, maximum: 100, description: "Optional JPEG/WebP compression percentage, 0–100. Not supported for PNG." },
-  moderation: { type: "string", enum: ["auto", "low"], description: "Generation ONLY (no reference_images). With any references, pass null, not auto or low: even identity/style references select editing. Omitting this field inherits a configured default and may fail locally before dispatch." },
   safety_identifier: { type: "string", maxLength: 128, description: "Optional stable safety identifier, at most 128 characters. Prefer a hash rather than personal information." },
   user: { type: "string", description: "Optional deprecated end-user identifier; prefer safety_identifier." },
   input_fidelity: { type: "string", enum: ["high", "low"], description: "Optional edit-only fidelity: high/low for GPT Image 1.5, low only for GPT Image 1 Mini. Not enabled for GPT Image 2/2.5/2.6." },
@@ -60,6 +59,7 @@ const baseline = {
   n: 1,
   background: "auto",
   orientation: "auto",
+  moderation: "low",
 } satisfies ApiParameters
 
 // Only fields with no built-in value can be removed with an explicit null.
@@ -84,8 +84,13 @@ export function parameterSchema(defaults: ApiDefaults) {
 }
 
 function merge(defaults: Record<string, unknown>, overrides: Record<string, unknown>) {
+  if (Object.hasOwn(overrides, "moderation")) throw new Error("moderation is configured by the plugin. Omit it from tool arguments.")
   const merged: Record<string, unknown> = { ...baseline, ...defaults, ...overrides }
   for (const [name, value] of Object.entries(merged)) {
+    if (name === "moderation") {
+      if (value !== "low" && value !== "auto") throw new Error("defaults.moderation must be low or auto.")
+      continue
+    }
     if (!Object.hasOwn(apiParameterProperties, name)) {
       throw new Error("Unknown image parameter. Credentials, mode, endpoint and streaming settings are not image parameters.")
     }
@@ -194,9 +199,6 @@ export function resolveApiParameters(defaults: ApiDefaults, overrides: Record<st
   }
   if (format !== "svg" && svg_model) throw new Error("svg_model requires SVG output. Clear an inherited value with null.")
   if (!editing && parameters.input_fidelity !== undefined) throw new Error("input_fidelity is only supported for edits.")
-  if (editing && parameters.moderation !== undefined) {
-    throw new Error('moderation is generation-only. Nonempty reference_images selects editing, including identity/style references. Pass "moderation": null to clear the configured or supplied value; omitting it retains the default. No image API request was submitted.')
-  }
   if (parameters.frame_duration_ms !== undefined) parameters.frame_duration_ms = Math.round(parameters.frame_duration_ms / 10) * 10
   return { parameters, format, n }
 }

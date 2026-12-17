@@ -69,6 +69,7 @@ export function referenceDescription(tool: ObjectValue): string {
     'Top-level image tool description exceeded 2048 characters or contained attachment handles.');
   check(description.includes('what to preserve') && description.includes('reference_images order'), 'Image tool lost reference-use guidance.');
   const schema = object(tool.parameters);
+  check(!JSON.stringify(tool).includes('moderation'), 'Image schema exposed the config-only moderation setting.');
   check(schema.additionalProperties === false && array(schema.required).includes('prompt') && array(schema.required).includes('output_path'),
     'Enabled image tool lost its strict argument schema.');
   const references = object(object(schema.properties).reference_images);
@@ -88,7 +89,6 @@ function editHandles(payload: ObjectValue, tool: ObjectValue): string[] {
 
 function imageArguments({ operation, route }: Scenario, handles: string[]): object {
   const image = { prompt: 'synthetic image', output_path: `${operation}.png` };
-  const edit = route === 'api' ? { moderation: null } : {};
   switch (operation) {
     case 'nested': return {};
     case 'batch': return { ...image, prompt: 'synthetic batch', n: 2 };
@@ -101,12 +101,12 @@ function imageArguments({ operation, route }: Scenario, handles: string[]): obje
       ...(operation === 'gif' ? { frame_count: 2, frame_duration_ms: 200 } : { svg_model: 'gpt-6-astra' }),
     };
     case 'edit': return {
-      ...image, ...edit, reference_images: [...handles, 'generate.png'], background: 'transparent',
+      ...image, reference_images: [...handles, 'generate.png'], background: 'transparent',
       ...(route === 'api' ? { complexity: 'low' } : {}),
     };
     case 'deny': return { ...image, output_path: 'restricted/deny.png' };
-    case 'deny-read': return { ...image, ...edit, reference_images: ['restricted/reference.png'] };
-    case 'foreign-attachment': return { ...image, ...edit, reference_images: [handles[0]] };
+    case 'deny-read': return { ...image, reference_images: ['restricted/reference.png'] };
+    case 'foreign-attachment': return { ...image, reference_images: [handles[0]] };
     case 'singular-reference': return { ...image, reference_image: 'reference.png' };
     case 'null-references': return { ...image, reference_images: null };
     case 'null-count': return { ...image, n: null };

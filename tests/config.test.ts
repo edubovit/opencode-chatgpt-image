@@ -5,7 +5,7 @@ import { apiParameterProperties, resolveApiParameters } from "../src/api-paramet
 
 const base = {
   model: "gpt-image-2.6-sunburst", quality: "max", size: "3840x2160",
-  output_format: "png", n: 1, background: "auto",
+  output_format: "png", n: 1, background: "auto", moderation: "low",
 }
 const oldModel = { model: "gpt-image-1.5", quality: "high", size: "1024x1024" }
 const resolve = (overrides: Record<string, unknown> = {}, editing = false) => resolveApiParameters({}, overrides, editing)
@@ -80,12 +80,12 @@ test("removed mode and enabledByDefault options fail alone and alongside current
   }
 })
 
-test("caller overrides every default without changing config or inputs", () => {
+test("caller overrides the tool controls without changing config or inputs", () => {
   const config = parseConfig({ defaults: { background: "transparent", orientation: "vertical" } })
   const before = structuredClone(config)
   const overrides = { ...oldModel, quality: "medium", size: "1536x1024", orientation: "horizontal", output_format: "jpeg", background: "opaque", n: 2 }
   const resolved = resolveApiParameters(config.defaults, overrides, false)
-  assert.deepEqual(resolved.parameters, { model: "gpt-image-1.5", quality: "medium", size: "1536x1024", output_format: "jpeg", background: "opaque", n: 2 })
+  assert.deepEqual(resolved.parameters, { model: "gpt-image-1.5", quality: "medium", size: "1536x1024", output_format: "jpeg", background: "opaque", n: 2, moderation: "low" })
   assert.deepEqual(config, before)
   assert.equal(overrides.orientation, "horizontal")
 })
@@ -215,7 +215,7 @@ test("rejects null, non-scalars, wrong types, NaN and out-of-range values", () =
     orientation: [null, "portrait", true, undefined], quality: [null, "MAX", "standard", 1, undefined],
     background: [null, "none", 0, undefined], n: [null, 0, 11, 1.1, NaN, Infinity, "1", undefined],
     output_format: [null, "jpg", "PNG", 1, undefined], output_compression: [-1, 101, 0.1, NaN, Infinity, "0", undefined],
-    moderation: ["high", false, undefined], safety_identifier: [1, "x".repeat(129), undefined],
+    safety_identifier: [1, "x".repeat(129), undefined],
     user: [1, {}, undefined], input_fidelity: ["auto", 1, undefined],
   }
   for (const [name, values] of Object.entries(invalid)) {
@@ -234,22 +234,23 @@ test("request validation applies to the merged combination", () => {
 })
 
 test("caller null clears optional configured defaults without sending null to OpenAI", () => {
-  const config = parseConfig({ defaults: { output_format: "webp", output_compression: 50, moderation: "low", safety_identifier: "fixture", user: "fixture" } })
-  const result = resolveApiParameters(config.defaults, { output_format: "png", output_compression: null, moderation: null, safety_identifier: null, user: null }, true)
-  for (const key of ["output_compression", "moderation", "safety_identifier", "user"]) assert.equal(Object.hasOwn(result.parameters, key), false)
+  const config = parseConfig({ defaults: { output_format: "webp", output_compression: 50, safety_identifier: "fixture", user: "fixture" } })
+  const result = resolveApiParameters(config.defaults, { output_format: "png", output_compression: null, safety_identifier: null, user: null }, true)
+  for (const key of ["output_compression", "safety_identifier", "user"]) assert.equal(Object.hasOwn(result.parameters, key), false)
   const editConfig = parseConfig({ defaults: { ...oldModel, input_fidelity: "high" } })
   assert.equal(Object.hasOwn(resolveApiParameters(editConfig.defaults, { input_fidelity: null }, false).parameters, "input_fidelity"), false)
-  assert.throws(() => parseConfig({ defaults: { moderation: null } }), /moderation/)
 })
 
-test("moderation is generation-only, including when inherited from config", () => {
+test("moderation is controlled by config for both generations and edits", () => {
+  for (const moderation of ["high", false, null, undefined, 0]) {
+    assert.throws(() => parseConfig({ defaults: { moderation } }), /defaults.moderation/)
+  }
   for (const moderation of ["auto", "low"]) {
     const config = parseConfig({ defaults: { moderation } })
     assert.equal(resolveApiParameters(config.defaults, {}, false).parameters.moderation, moderation)
-    assert.throws(() => resolveApiParameters(config.defaults, {}, true), /moderation.*generation/)
-    assert.throws(() => resolve({ moderation }, true), /moderation.*generation/)
+    assert.equal(resolveApiParameters(config.defaults, {}, true).parameters.moderation, moderation)
   }
-  assert.equal(Object.hasOwn(resolve({}, true).parameters, "moderation"), false)
+  assert.equal(resolve({}, true).parameters.moderation, "low")
 })
 
 test("input_fidelity is edit-only and limited to verified models", () => {
@@ -270,11 +271,11 @@ test("input_fidelity is edit-only and limited to verified models", () => {
 test("configuration defers operation-specific gating until a request", () => {
   const config = parseConfig({ defaults: { ...oldModel, input_fidelity: "high", moderation: "auto" } })
   assert.throws(() => resolveApiParameters(config.defaults, {}, false), /input_fidelity/)
-  assert.throws(() => resolveApiParameters(config.defaults, {}, true), /moderation/)
+  assert.equal(resolveApiParameters(config.defaults, {}, true).parameters.moderation, "auto")
 })
 
 test("parameter schema contains only supported scalar image parameters and no credentials", () => {
-  assert.deepEqual(Object.keys(apiParameterProperties).sort(), ["model", "size", "orientation", "quality", "background", "n", "output_format", "output_compression", "moderation", "safety_identifier", "user", "input_fidelity", "complexity", "frame_count", "frame_duration_ms", "svg_model"].sort())
+  assert.deepEqual(Object.keys(apiParameterProperties).sort(), ["model", "size", "orientation", "quality", "background", "n", "output_format", "output_compression", "safety_identifier", "user", "input_fidelity", "complexity", "frame_count", "frame_duration_ms", "svg_model"].sort())
   for (const property of Object.values(apiParameterProperties)) {
     assert.ok(["string", "integer"].includes(property.type))
     assert.ok(property.description.length > 0)

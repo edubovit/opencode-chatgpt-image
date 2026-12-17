@@ -59,7 +59,7 @@ test("the API tool can use a key retained under an off default without host OAut
   assert.equal(f.requests[0]!.url, "https://api.openai.com/v1/images/generations")
   assert.deepEqual(JSON.parse(String(f.requests[0]!.body)), {
     prompt: defaultInput.prompt, model: "gpt-image-2.6-sunburst", quality: "max", size: "3840x2160",
-    output_format: "png", n: 1, background: "auto",
+    output_format: "png", n: 1, background: "auto", moderation: "low",
   })
   assert.deepEqual(f.permissions[0]?.resources, ["gpt-image-2.6-sunburst"])
   const absolute = join(f.directory, defaultInput.output_path).replaceAll("\\", "/")
@@ -84,29 +84,28 @@ test("configured end-user identifiers are private to the image request", async t
   for (const id of Object.values(identifiers)) assert.ok(!visible.includes(id))
 })
 
-test("reference calls explain how to clear inherited moderation and null resolves it", async t => {
-  const f = await apiTool(t, { defaults: { moderation: "low" } })
-  await writeFile(join(f.directory, "reference.png"), png)
-  const input = { ...defaultInput, reference_images: ["reference.png"] }
-  const clearModeration = /moderation\W+null/i
-  await assert.rejects(f.run(input), (error: Error) => {
-    assert.match(error.message, clearModeration)
-    assert.match(error.message, /no (?:image API )?request (?:was )?submitted/i)
-    return true
+for (const configured of [undefined, "low", "auto"]) {
+  test(`API sends config-only moderation on generations and edits: ${configured ?? "default"}`, async t => {
+    const f = await apiTool(t, { defaults: configured ? { moderation: configured } : {} })
+    assert.doesNotMatch(JSON.stringify(f.tool), /moderation/i)
+    await writeFile(join(f.directory, "reference.png"), png)
+    const edit = { ...defaultInput, output_path: "edit.png", reference_images: ["reference.png"] }
+    for (const input of [defaultInput, edit]) {
+      for (const moderation of ["low", "auto", null]) {
+        await assert.rejects(f.run({ ...input, moderation }), /moderation is configured/)
+      }
+    }
+    assert.equal(f.requests.length, 0)
+    assert.equal(f.permissions.length, 0)
+    await f.run()
+    await f.run(edit)
+    assert.equal(f.requests.length, 2)
+    assert.equal(JSON.parse(String(f.requests[0]!.body)).moderation, configured ?? "low")
+    const body = f.requests[1]!.body
+    assert.ok(body instanceof FormData)
+    assert.deepEqual(body.getAll("moderation"), [configured ?? "low"])
   })
-  assert.equal(f.requests.length, 0)
-  assert.equal(f.permissions.length, 0)
-  for (const term of [/defaults/i, /identity/i, /style/i, /editing/i, clearModeration]) assert.match(f.tool.description, term)
-  const props = (f.tool.input as { properties: Record<string, { description: string; default?: unknown }> }).properties
-  assert.match(props.reference_images!.description, clearModeration)
-  assert.match(props.moderation!.description, /pass\W+null/i)
-  assert.equal(props.moderation!.default, "low")
-  await f.run({ ...input, moderation: null })
-  assert.equal(f.requests.length, 1)
-  const body = f.requests[0]!.body
-  assert.ok(body instanceof FormData)
-  assert.equal(body.has("moderation"), false)
-})
+}
 
 test("mask guidance names the artifact and recommends markup without automatic substitution", async t => {
   const f = await apiTool(t)
@@ -247,7 +246,7 @@ test("caller parameters override configured defaults and n images get distinct a
     return imageResponse(png, 3)
   })
   const result = await f.run({ prompt: "Test", output_path: "result.png", ...overrides })
-  assert.deepEqual(JSON.parse(String(f.requests[0]!.body)), { prompt: "Test", output_format: "png", ...overrides })
+  assert.deepEqual(JSON.parse(String(f.requests[0]!.body)), { prompt: "Test", output_format: "png", moderation: "low", ...overrides })
   for (const name of names) assert.deepEqual(await readFile(join(f.directory, name)), png)
   assert.ok(Array.isArray(result.content))
   assert.equal(result.content.filter(part => part.type === "file").length, 3)

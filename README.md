@@ -119,7 +119,9 @@ The subscription tool has one more argument: `background` (`opaque` by default, 
 
 ## API controls
 
-Pass these per call or under `options.defaults`. Omitting a field inherits its configured value. **With any references, pass `"moderation": null`** to clear a generation-only default. `"auto"` still supplies a value. The plugin removes explicit nulls locally for the optional fields below. It rejects incompatible settings before submission.
+Set `options.defaults.moderation` in `opencode.json` to `"low"` (the plugin default) or `"auto"`. The plugin sends this setting on every OpenAI API generation and edit. Tool calls cannot override or clear it. The ChatGPT subscription route is unchanged.
+
+Pass the controls below per call or under `options.defaults`. Omitting a field inherits its configured value. The plugin removes explicit nulls locally for optional fields and rejects incompatible settings before submission.
 
 | Control | Default and choices |
 | --- | --- |
@@ -137,7 +139,6 @@ For 2/2.5/2.6 raster images, both edges must be multiples of 16, at most 3840. A
 | --- | --- |
 | `complexity` | 2.6 planning effort: `low` for focused edits, `medium` or `high` for complex layouts. The API defaults to `high`. Independent of rendering quality. |
 | `output_compression` | JPEG/WebP only, 0–100. |
-| `moderation` | Generation only, `auto` or `low`. |
 | `input_fidelity` | Edits only: `high` or `low` on 1.5, `low` on Mini. |
 | `safety_identifier`, `user` | Prefer a privacy-preserving `safety_identifier` (up to 128 characters) over legacy `user`. Configured values go to the Images API and are hidden from the chat model. |
 | `svg_model` | Required for SVG only. Authoring model ID, e.g. `gpt-6-astra`. |
